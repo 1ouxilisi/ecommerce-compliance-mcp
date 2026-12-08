@@ -10,6 +10,34 @@
 
 Windows 上如果 `docker info` 报 `Docker Desktop is unable to start`，先以管理员身份启动 Docker Desktop，等托盘图标变为 running 再执行下面的命令。
 
+### 1.1 Docker Desktop 服务起不来时：改用 WSL2 Engine
+
+如果 `com.docker.service` 是 `Stopped`，且 `Start-Service com.docker.service` 报 `Cannot open 'com.docker.service' service`，说明当前 Windows 会话没有服务控制权限，Docker Desktop 的 Linux engine 不会启动。此时可以直接使用 WSL2 发行版里的 Docker Engine，镜像和容器都在 WSL 内，不依赖 Docker Desktop。
+
+以 Ubuntu 24.04 为例：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y docker.io docker-compose-v2
+sudo service docker start
+docker info
+```
+
+构建并启动（在仓库根目录）：
+
+```bash
+docker build --target api -t ecommerce-compliance-mcp:0.4.1 .
+docker build --target mcp -t ecommerce-compliance-mcp:0.4.1-mcp .
+docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up -d
+```
+
+`docker-compose.wsl.yml` 只覆盖端口：API 发布到 `18000`，MCP 发布到 `18001`，避免和 Windows 本机已占用的 `8000/8001` 冲突。Windows 侧访问：
+
+- API：`http://127.0.0.1:18000/healthz`
+- MCP：`http://127.0.0.1:18001/mcp`
+
+注意：WSL 里的镜像不会出现在 Docker Desktop 的镜像列表里，这是两个独立的 daemon。WSL 发行版没有活动会话时可能被回收，容器会随 Docker 服务停止；需要长期常驻时，保持一个 WSL 会话运行，或用 Windows 计划任务在登录后启动 Docker 与 compose。
+
 ## 2. 启动 REST API
 
 ```bash

@@ -1,0 +1,14 @@
+# WSL2 Docker Engine 端口覆盖。
+# Docker Desktop 不可用时，用这份覆盖文件把容器发布到 WSL 网卡，
+# Windows 侧可直接用 http://127.0.0.1:18000 与 http://127.0.0.1:18001 访问。
+#
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up -d
+services:
+  api:
+    ports: !override
+      - "18000:8000"
+
+  mcp:
+    ports: !override
+      - "18001:8001"
