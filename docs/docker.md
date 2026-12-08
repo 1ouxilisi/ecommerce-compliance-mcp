@@ -88,7 +88,7 @@ docker compose ps
 
 端点：`http://127.0.0.1:8001/mcp`。`MCP_HOST` / `MCP_PORT` 由服务自己读取，不依赖 FastMCP 的 `FASTMCP_*` 前缀。
 
-MCP 没有 API Key 鉴权，不要把它直接暴露到公网；需要远程接入时，放在带鉴权的反向代理后面，并配置 FastMCP 的 `transport_security` 允许域名。
+MCP 没有 API Key 鉴权，不要把它直接暴露到公网；需要远程接入时，放在带鉴权的反向代理后面，并配置 FastMCP 的 `transport_security` 允许域名。`docker-compose.prod.yml` 已经在 Caddy 层加了 `Authorization: Bearer <MCP_TOKEN>` 校验，直接使用该入口时不需要再额外加鉴权。
 
 ## 4. 镜像结构
 
