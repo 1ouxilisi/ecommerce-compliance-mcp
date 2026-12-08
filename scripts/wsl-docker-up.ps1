@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [string]$Distro = "Ubuntu",
-    [string]$RepoPath = (Split-Path -Parent $PSScriptRoot)
+    [string]$RepoPath = (Split-Path -Parent $PSScriptRoot),
+    [switch]$Prod
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,7 +39,12 @@ while ($true) {
             throw "Docker daemon 未在 30 秒内就绪"
         }
 
-        Invoke-Wsl "cd '$wslRepo' && docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up -d"
+        if ($Prod) {
+            Invoke-Wsl "cd '$wslRepo' && docker compose -f docker-compose.prod.yml up -d"
+        }
+        else {
+            Invoke-Wsl "cd '$wslRepo' && docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up -d"
+        }
 
         # 这个前台进程让 WSL 发行版保持运行；退出后外层循环会自动重启。
         Invoke-Wsl "exec sleep infinity"

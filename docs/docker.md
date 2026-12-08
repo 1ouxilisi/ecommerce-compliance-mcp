@@ -44,6 +44,8 @@ docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up 
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-docker-up.ps1
+# 启动 Caddy 生产入口（80/443）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-docker-up.ps1 -Prod
 ```
 
 脚本会一直占用一个 PowerShell 窗口；关闭窗口即停止保活，容器可能随 WSL 回收而停止。如果启动文件夹策略拦截含 WSL/Docker 的启动脚本，需要改用管理员权限创建计划任务，或把该命令放进允许的启动项。
