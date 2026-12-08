@@ -35,6 +35,11 @@ ecommerce-compliance-mcp/
 │   └── ecommerce_rules.json  # 规则库 v0.1.1（5 类 / 60 词）
 ├── docs/
 │   └── api-spec.md           # 接口契约
+├── deploy/
+│   ├── README.md             # 生产部署手册（systemd + Caddy）
+│   ├── Caddyfile
+│   ├── ecommerce-compliance.service
+│   └── ecommerce-compliance.env.example
 ├── tests/                    # 引擎 + 接口自动化用例
 ├── Dockerfile
 ├── docker-compose.yml
@@ -61,7 +66,7 @@ docker compose up -d --build
 curl http://127.0.0.1:8000/healthz
 ```
 
-镜像内置 `HEALTHCHECK`，默认以非 root 用户运行；公网部署时在容器前加 Nginx/Caddy 处理域名与 TLS。
+镜像内置 `HEALTHCHECK`，默认以非 root 用户运行；端口只绑定 `127.0.0.1`，公网入口由 Nginx/Caddy 负责。完整的服务器部署步骤见 [`deploy/README.md`](deploy/README.md)。
 
 ## 环境变量
 
