@@ -38,6 +38,16 @@ docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up 
 
 注意：WSL 里的镜像不会出现在 Docker Desktop 的镜像列表里，这是两个独立的 daemon。WSL 发行版没有活动会话时可能被回收，容器会随 Docker 服务停止；需要长期常驻时，保持一个 WSL 会话运行，或用 Windows 计划任务在登录后启动 Docker 与 compose。
 
+### 1.2 Windows 侧启动与保活
+
+仓库提供 `scripts/wsl-docker-up.ps1`：启动 WSL 里的 Docker、执行 compose，然后用一个前台 `sleep infinity` 保持 WSL 会话。手动运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-docker-up.ps1
+```
+
+脚本会一直占用一个 PowerShell 窗口；关闭窗口即停止保活，容器可能随 WSL 回收而停止。如果启动文件夹策略拦截含 WSL/Docker 的启动脚本，需要改用管理员权限创建计划任务，或把该命令放进允许的启动项。
+
 ## 2. 启动 REST API
 
 ```bash
