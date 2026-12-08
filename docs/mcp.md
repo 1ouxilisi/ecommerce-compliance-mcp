@@ -1,0 +1,83 @@
+# MCP 接入说明
+
+服务同时提供 MCP（Model Context Protocol）接口，默认走 stdio，适合接入 Claude Desktop、Cursor、各类支持 MCP 的智能体框架。
+
+## 安装与启动
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-mcp.txt
+
+# 从仓库根目录启动（stdio）
+python -m app.mcp_server
+```
+
+MCP 进程复用与 REST 相同的规则库和检测逻辑，默认读取 `rules/ecommerce_rules.json`，可用 `RULES_PATH` 指向其他规则文件。
+
+## 客户端配置
+
+以 Claude Desktop 一类支持 `command` / `args` / `env` 的客户端为例：
+
+```json
+{
+  "mcpServers": {
+    "ecommerce-compliance": {
+      "command": "/opt/ecommerce-compliance-mcp/.venv/bin/python",
+      "args": ["-m", "app.mcp_server"],
+      "env": {
+        "PYTHONPATH": "/opt/ecommerce-compliance-mcp",
+        "RULES_PATH": "/opt/ecommerce-compliance-mcp/rules/ecommerce_rules.json"
+      }
+    }
+  }
+}
+```
+
+Windows 把 `command` 换成 `C:\\path\\to\\.venv\\Scripts\\python.exe`，`PYTHONPATH` 与 `RULES_PATH` 换成对应绝对路径。
+
+## 工具列表
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `check_compliance` | `text`、`return_suggestion` | 单条检测，返回风险等级、命中词、位置与建议 |
+| `check_compliance_batch` | `texts`、`return_suggestion` | 批量检测，单次最多 50 条，返回逐条结果与汇总 |
+| `list_compliance_rules` | 无 | 查询规则版本、类目、法规依据与词条数量 |
+
+### check_compliance 返回示例
+
+```json
+{
+  "risk_level": "high",
+  "is_compliant": false,
+  "hit_count": 1,
+  "hit_rules": [
+    {
+      "type": "false_efficacy",
+      "name": "虚假功效宣传",
+      "risk_level": "high",
+      "keyword": "根治",
+      "position": [6, 8],
+      "description": "普通商品宣称医疗功效，或无依据承诺效果",
+      "legal_basis": "《广告法》第二十八条"
+    }
+  ],
+  "suggestion": "1. 删除「根治」等功效承诺，普通商品不得宣称医疗效果"
+}
+```
+
+字段语义与 REST 接口一致，详见 [`api-spec.md`](api-spec.md)。
+
+## 限制
+
+- 单条文本上限 5000 字（`MAX_TEXT_LENGTH`），批量上限 50 条（`MAX_BATCH_SIZE`）。
+- 输入为空或超长时工具返回 `isError: true`，错误信息包含具体下标。
+- 检测是确定性关键词匹配，不调用大模型；不覆盖隐晦语义擦边、行业黑话与多语种。
+
+## HTTP 传输（可选）
+
+```bash
+MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8001 python -m app.mcp_server
+```
+
+默认端点为 `http://127.0.0.1:8001/mcp`。该模式没有内置鉴权，只建议绑定回环地址或放在带鉴权的反向代理后面；对外提供常规 API 时优先用 REST 服务。

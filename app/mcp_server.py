@@ -1,0 +1,107 @@
+"""MCP 服务：把合规检测能力暴露为 MCP 工具（默认 stdio）。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+
+from .engine import ComplianceEngine, load_rules
+from .service import build_batch_result, rules_summary, validate_text
+
+DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "rules" / "ecommerce_rules.json"
+
+_engine: ComplianceEngine | None = None
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def get_engine() -> ComplianceEngine:
+    """进程内复用同一份规则，避免每次调用都读盘。"""
+    global _engine
+    if _engine is None:
+        rules_path = Path(os.getenv("RULES_PATH", str(DEFAULT_RULES_PATH)))
+        _engine = ComplianceEngine(load_rules(rules_path))
+    return _engine
+
+
+def _max_text_length() -> int:
+    return _env_int("MAX_TEXT_LENGTH", 5000)
+
+
+def _max_batch_size() -> int:
+    return _env_int("MAX_BATCH_SIZE", 50)
+
+
+mcp = FastMCP(
+    "ecommerce-compliance",
+    instructions=(
+        "电商直播话术合规校验。用于直播脚本、商品文案、短视频口播稿发布前的风险预审，"
+        "覆盖绝对化用语、虚假功效、价格促销、诱导交易、资质引证五类违规。"
+        "检测为确定性关键词匹配，不调用大模型；命中结果包含原文位置与改写建议。"
+    ),
+    host=os.getenv("MCP_HOST", "127.0.0.1"),
+    port=_env_int("MCP_PORT", 8001),
+)
+
+
+@mcp.tool()
+def check_compliance(text: str, return_suggestion: bool = True) -> dict[str, Any]:
+    """检测单条电商话术的合规风险。
+
+    Args:
+        text: 待检测文本，建议不超过 5000 字。
+        return_suggestion: 是否返回改写建议，默认 true。
+
+    Returns:
+        包含 risk_level（high/medium/low/none）、is_compliant、hit_count、
+        hit_rules（关键词、位置、法规依据）与 suggestion 的字典。
+    """
+    validate_text(text, _max_text_length())
+    return get_engine().check(text, return_suggestion=return_suggestion)
+
+
+@mcp.tool()
+def check_compliance_batch(texts: list[str], return_suggestion: bool = True) -> dict[str, Any]:
+    """批量检测多段电商话术，单次最多 50 条。
+
+    适合一次检查整份直播脚本或多条商品文案。任意一条为空或超长时整批报错，
+    错误信息会带上下标（如 texts[3] is empty）。
+
+    Args:
+        texts: 待检测文本列表，顺序与返回结果一致。
+        return_suggestion: 是否返回改写建议，默认 true。
+
+    Returns:
+        包含 total、compliant_count、non_compliant_count、risk_level、total_hits
+        与 results（每条含 index）的汇总字典。
+    """
+    return build_batch_result(
+        get_engine(),
+        texts,
+        max_length=_max_text_length(),
+        max_batch=_max_batch_size(),
+        return_suggestion=return_suggestion,
+    )
+
+
+@mcp.tool()
+def list_compliance_rules() -> dict[str, Any]:
+    """查询当前规则库版本、类目、法规依据与词条数量。"""
+    return rules_summary(get_engine().ruleset)
+
+
+def main() -> None:
+    transport = os.getenv("MCP_TRANSPORT", "stdio").strip() or "stdio"
+    mcp.run(transport=transport)  # type: ignore[arg-type]
+
+
+if __name__ == "__main__":
+    main()

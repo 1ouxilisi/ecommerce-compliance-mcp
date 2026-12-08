@@ -1,6 +1,6 @@
 # 电商直播话术合规校验服务
 
-> 面向智能体与自动化营销流程的前置风险预审工具，覆盖《广告法》及主流电商平台直播违规规则，识别营销话术风险点，输出结构化结果，可无缝接入直播脚本生成、客服自动回复、短视频文案等自动化链路。
+> 面向智能体与自动化营销流程的前置风险预审工具，覆盖《广告法》及主流电商平台直播违规规则，识别营销话术风险点，输出结构化结果。提供 REST 与 MCP 两种接入方式，可无缝接入直播脚本生成、客服自动回复、短视频文案等自动化链路。
 
 ## 核心检测维度
 
@@ -28,22 +28,26 @@
 ecommerce-compliance-mcp/
 ├── app/
 │   ├── main.py               # FastAPI 入口，单条/批量/规则接口与中间件
+│   ├── mcp_server.py         # MCP 入口，stdio / streamable-http
+│   ├── service.py            # REST 与 MCP 共用的校验与结果组装
 │   ├── engine.py             # 规则加载、最长匹配、结构化输出
 │   ├── ratelimit.py          # 单实例滑动窗口限流
 │   └── schemas.py            # 请求模型
 ├── rules/
 │   └── ecommerce_rules.json  # 规则库 v0.1.1（5 类 / 60 词）
 ├── docs/
-│   └── api-spec.md           # 接口契约
+│   ├── api-spec.md           # REST 接口契约
+│   └── mcp.md                # MCP 接入说明
 ├── deploy/
 │   ├── README.md             # 生产部署手册（systemd + Caddy）
 │   ├── Caddyfile
 │   ├── ecommerce-compliance.service
 │   └── ecommerce-compliance.env.example
-├── tests/                    # 引擎 + 接口自动化用例
+├── tests/                    # 引擎 + 接口 + MCP 自动化用例
 ├── Dockerfile
 ├── docker-compose.yml
-└── requirements.txt
+├── requirements.txt
+└── requirements-mcp.txt
 ```
 
 ## 本地运行
@@ -58,6 +62,17 @@ uvicorn app.main:app --reload --port 8000
 - 接口文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/healthz>
 - 跑测试：`python -m pytest`
+
+## MCP 接入
+
+服务内置 MCP 服务器，可直接挂到 Claude Desktop、Cursor 等支持 MCP 的客户端：
+
+```bash
+pip install -r requirements-mcp.txt
+python -m app.mcp_server
+```
+
+提供 `check_compliance`、`check_compliance_batch`、`list_compliance_rules` 三个工具，默认 stdio。客户端配置、返回示例与 HTTP 传输说明见 [`docs/mcp.md`](docs/mcp.md)。
 
 ## Docker 部署
 
@@ -77,6 +92,11 @@ curl http://127.0.0.1:8000/healthz
 | `MAX_BATCH_SIZE` | `50` | 批量检测单次最多条数 |
 | `API_KEY` | 空（不校验） | 设置后 `/api/*` 需带 `X-API-Key` |
 | `RATE_LIMIT_PER_MINUTE` | `10` | 每 IP 每分钟请求数，`0` 关闭 |
+| `MCP_TRANSPORT` | `stdio` | MCP 运行方式：`stdio` / `streamable-http` / `sse` |
+| `MCP_HOST` | `127.0.0.1` | MCP HTTP 模式监听地址 |
+| `MCP_PORT` | `8001` | MCP HTTP 模式监听端口 |
+
+`API_KEY` 与限流仅作用于 REST 接口；MCP 走 stdio 时由客户端进程直接拉起，不经过这两层。
 
 ## 快速接入
 
@@ -114,6 +134,7 @@ curl -X POST https://你的域名/api/v1/ecommerce/compliance/check/batch \
 
 ## 更新日志
 
+- v0.3.0 2026-12-08：新增 MCP 服务器（stdio / streamable-http），提供单条检测、批量检测、规则查询三个工具；抽取 REST 与 MCP 共用的服务层
 - v0.2.0 2026-12-08：新增批量检测接口（≤50 条/次，含汇总统计）与规则查询接口；`/healthz` 增加 `service_version`
 - v0.1.1 2026-12-08：落地 FastAPI 服务与 Docker 镜像；规则库把单字「最」「第一」收敛为词组匹配（5 类 / 60 词），避免「最近」「第一步」误报；新增鉴权（1004）与限流（1003）
 - v0.1 2026-12-08：初始版本，5 大类基础电商营销违规规则库与接口契约
