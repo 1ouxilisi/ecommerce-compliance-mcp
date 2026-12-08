@@ -27,7 +27,7 @@
 ```
 ecommerce-compliance-mcp/
 ├── app/
-│   ├── main.py               # FastAPI 入口，鉴权与限流中间件
+│   ├── main.py               # FastAPI 入口，单条/批量/规则接口与中间件
 │   ├── engine.py             # 规则加载、最长匹配、结构化输出
 │   ├── ratelimit.py          # 单实例滑动窗口限流
 │   └── schemas.py            # 请求模型
@@ -74,6 +74,7 @@ curl http://127.0.0.1:8000/healthz
 |---|---|---|
 | `RULES_PATH` | `rules/ecommerce_rules.json` | 规则库路径 |
 | `MAX_TEXT_LENGTH` | `5000` | 单次检测文本长度上限 |
+| `MAX_BATCH_SIZE` | `50` | 批量检测单次最多条数 |
 | `API_KEY` | 空（不校验） | 设置后 `/api/*` 需带 `X-API-Key` |
 | `RATE_LIMIT_PER_MINUTE` | `10` | 每 IP 每分钟请求数，`0` 关闭 |
 
@@ -93,6 +94,12 @@ curl -X POST https://你的域名/api/v1/ecommerce/compliance/check \
   -H "Content-Type: application/json" \
   -H "X-API-Key: 你的key" \
   -d '{"text": "这款产品全网最低价，七天根治问题"}'
+
+# 批量检测（单次 ≤ 50 条）
+curl -X POST https://你的域名/api/v1/ecommerce/compliance/check/batch \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: 你的key" \
+  -d '{"texts": ["这款产品全网最低价", "这款杯子容量 500 毫升"]}'
 ```
 
 ### 返回示例
@@ -107,6 +114,7 @@ curl -X POST https://你的域名/api/v1/ecommerce/compliance/check \
 
 ## 更新日志
 
+- v0.2.0 2026-12-08：新增批量检测接口（≤50 条/次，含汇总统计）与规则查询接口；`/healthz` 增加 `service_version`
 - v0.1.1 2026-12-08：落地 FastAPI 服务与 Docker 镜像；规则库把单字「最」「第一」收敛为词组匹配（5 类 / 60 词），避免「最近」「第一步」误报；新增鉴权（1004）与限流（1003）
 - v0.1 2026-12-08：初始版本，5 大类基础电商营销违规规则库与接口契约
 

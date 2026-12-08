@@ -16,3 +16,10 @@ class CheckRequest(BaseModel):
 
     text: str
     options: CheckOptions | None = None
+
+
+class BatchCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    texts: list[str]
+    options: CheckOptions | None = None

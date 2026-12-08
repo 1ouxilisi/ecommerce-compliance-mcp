@@ -4,6 +4,8 @@ from fastapi.testclient import TestClient
 from app.main import app
 
 CHECK_URL = "/api/v1/ecommerce/compliance/check"
+BATCH_URL = "/api/v1/ecommerce/compliance/check/batch"
+RULES_URL = "/api/v1/ecommerce/rules"
 
 
 @pytest.fixture()
@@ -69,8 +71,77 @@ def test_healthz(client: TestClient) -> None:
     body = client.get("/healthz").json()
 
     assert body["status"] == "ok"
+    assert body["service_version"] == "0.2.0"
     assert body["rule_version"] == "v0.1.1"
     assert body["groups"] == 5
+
+
+def test_batch_success(client: TestClient) -> None:
+    body = client.post(
+        BATCH_URL,
+        json={"texts": ["这款面霜七天根治皱纹", "这款杯子容量 500 毫升"]},
+    ).json()
+
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["total"] == 2
+    assert data["compliant_count"] == 1
+    assert data["non_compliant_count"] == 1
+    assert data["risk_level"] == "high"
+    assert data["total_hits"] == 1
+    assert [item["index"] for item in data["results"]] == [0, 1]
+    assert data["results"][0]["hit_rules"][0]["keyword"] == "根治"
+
+
+def test_batch_empty(client: TestClient) -> None:
+    body = client.post(BATCH_URL, json={"texts": []}).json()
+
+    assert body["code"] == 1001
+
+
+def test_batch_empty_item(client: TestClient) -> None:
+    body = client.post(BATCH_URL, json={"texts": ["正常文本", "   "]}).json()
+
+    assert body["code"] == 1001
+    assert "texts[1]" in body["msg"]
+
+
+def test_batch_too_many(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MAX_BATCH_SIZE", "2")
+    with TestClient(app) as limited:
+        body = limited.post(BATCH_URL, json={"texts": ["a", "b", "c"]}).json()
+
+    assert body["code"] == 1001
+    assert "2 items" in body["msg"]
+
+
+def test_batch_item_too_long(client: TestClient) -> None:
+    body = client.post(BATCH_URL, json={"texts": ["a" * 5001]}).json()
+
+    assert body["code"] == 1001
+    assert "texts[0]" in body["msg"]
+
+
+def test_batch_suggestion_disabled(client: TestClient) -> None:
+    body = client.post(
+        BATCH_URL,
+        json={"texts": ["全网最低价"], "options": {"return_suggestion": False}},
+    ).json()
+
+    assert body["code"] == 0
+    assert body["data"]["results"][0]["suggestion"] == ""
+
+
+def test_rules_endpoint(client: TestClient) -> None:
+    body = client.get(RULES_URL).json()
+
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["rule_version"] == "v0.1.1"
+    assert data["group_count"] == 5
+    assert data["keyword_count"] == 60
+    assert len(data["groups"]) == 5
+    assert all(group["keyword_count"] > 0 for group in data["groups"])
 
 
 def test_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
