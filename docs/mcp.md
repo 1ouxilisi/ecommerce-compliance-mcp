@@ -85,3 +85,12 @@ MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8001 python -m app.mcp
 ```
 
 默认端点为 `http://127.0.0.1:8001/mcp`。该模式没有内置鉴权，只建议绑定回环地址或放在带鉴权的反向代理后面；对外提供常规 API 时优先用 REST 服务。
+
+`MCP_HOST` / `MCP_PORT` 由 `app/mcp_server.py` 显式读取并覆盖 FastMCP 设置，因此不要求调用方再设置 `FASTMCP_*`。如果反代使用域名访问，需要额外配置 FastMCP 的 `transport_security` 允许该 Host，否则会被 DNS rebinding 保护拒绝。
+
+Docker 方式：
+
+```bash
+docker compose --profile mcp up -d --build
+# 端点：http://127.0.0.1:8001/mcp
+```

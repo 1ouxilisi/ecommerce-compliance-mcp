@@ -1,10 +1,62 @@
+name: ecommerce-compliance-mcp
+
 services:
   api:
-    build: .
-    image: ecommerce-compliance-mcp:0.1.1
+    build:
+      context: .
+      target: api
+      args:
+        APP_VERSION: "0.4.1"
+    image: ecommerce-compliance-mcp:0.4.1
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      RULES_PATH: /app/rules/ecommerce_rules.json
       MAX_TEXT_LENGTH: "5000"
-      # API_KEY: "change-me"   # 公网部署时务必打开
+      MAX_BATCH_SIZE: "50"
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-10}"
+      API_KEY: "${API_KEY:-}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mcp:
+    profiles: ["mcp"]
+    build:
+      context: .
+      target: mcp
+      args:
+        APP_VERSION: "0.4.1"
+    image: ecommerce-compliance-mcp:0.4.1-mcp
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      RULES_PATH: /app/rules/ecommerce_rules.json
+      MAX_TEXT_LENGTH: "5000"
+      MAX_BATCH_SIZE: "50"
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

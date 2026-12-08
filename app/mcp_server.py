@@ -120,8 +120,32 @@ def list_compliance_rules() -> dict[str, Any]:
     return rules_summary(get_engine().ruleset)
 
 
+def _apply_http_env() -> None:
+    """把 MCP_HOST / MCP_PORT 映射到 FastMCP 设置。
+
+    FastMCP 自身只读取 FASTMCP_* 前缀；这里保留本项目文档约定的
+    MCP_HOST / MCP_PORT，容器和 systemd 都只依赖这一组变量。
+    """
+    host = os.getenv("MCP_HOST", "").strip()
+    if host:
+        mcp.settings.host = host
+
+    raw_port = os.getenv("MCP_PORT", "").strip()
+    if not raw_port:
+        return
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ValueError("MCP_PORT must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("MCP_PORT must be between 1 and 65535")
+    mcp.settings.port = port
+
+
 def main() -> None:
     transport = os.getenv("MCP_TRANSPORT", "stdio").strip() or "stdio"
+    if transport != "stdio":
+        _apply_http_env()
     mcp.run(transport=transport)  # type: ignore[arg-type]
 
 

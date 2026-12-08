@@ -67,3 +67,22 @@ def test_check_compliance_industry_scope() -> None:
 
     assert general["risk_level"] == "none"
     assert jadeite["risk_level"] == "low"
+
+
+def test_http_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp_server.mcp.settings, "host", "127.0.0.1")
+    monkeypatch.setattr(mcp_server.mcp.settings, "port", 8000)
+    monkeypatch.setenv("MCP_HOST", "0.0.0.0")
+    monkeypatch.setenv("MCP_PORT", "18001")
+
+    mcp_server._apply_http_env()
+
+    assert mcp_server.mcp.settings.host == "0.0.0.0"
+    assert mcp_server.mcp.settings.port == 18001
+
+
+def test_http_env_rejects_bad_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MCP_PORT", "not-a-port")
+
+    with pytest.raises(ValueError, match="MCP_PORT must be an integer"):
+        mcp_server._apply_http_env()

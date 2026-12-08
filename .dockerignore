@@ -1,5 +1,8 @@
 .git
 .gitignore
+.env
+.env.*
+!.env.example
 .venv
 venv
 __pycache__
@@ -8,6 +11,11 @@ __pycache__
 .ruff_cache
 tests
 docs
+deploy
+evals
+reports
+scripts
 README.md
 requirements-dev.txt
+pytest.ini
 docker-compose.yml

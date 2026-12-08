@@ -53,7 +53,7 @@ sudo systemctl status ecommerce-compliance --no-pager
 curl -s http://127.0.0.1:8000/healthz
 ```
 
-看到 `{"status":"ok","service_version":"0.4.0","rule_version":"v1.6",...}` 即本机就绪。
+看到 `{"status":"ok","service_version":"0.4.1","rule_version":"v1.6",...}` 即本机就绪。
 
 ## 5. 配 Caddy 自动 HTTPS
 
@@ -84,17 +84,28 @@ curl -s -X POST https://api.example.com/api/v1/ecommerce/compliance/check \
   -d '{"text":"这款面霜七天根治皱纹，全网最低价，央视推荐"}'
 ```
 
-返回 `code: 0` 且 `hit_count: 3` 即链路打通。
+返回 `code: 0` 且 `hit_count: 2` 即链路打通（命中「七天根治」与「全网最」）。
 
 ## Docker 方式（替代 2、4 步）
 
 ```bash
+cd /opt/ecommerce-compliance-mcp
+cp .env.example .env
+# 编辑 .env，写入 API_KEY
 docker compose up -d --build
 docker compose ps
 curl -s http://127.0.0.1:8000/healthz
 ```
 
-`docker-compose.yml` 已把端口绑定为 `127.0.0.1:8000`，不会直接暴露到公网；Caddy 仍按第 5 步配置。
+需要 MCP streamable-http 时：
+
+```bash
+docker compose --profile mcp up -d --build
+```
+
+`docker-compose.yml` 已把 API 绑定为 `127.0.0.1:8000`、MCP 绑定为 `127.0.0.1:8001`，不会直接暴露到公网；Caddy 仍按第 5 步配置。容器以非 root、只读文件系统运行，`API_KEY` / `RATE_LIMIT_PER_MINUTE` 从 `.env` 读取。Docker 主机的验收可执行 `python scripts/docker_smoke.py`。镜像细节见 [`docs/docker.md`](../docs/docker.md)。
+
+注意：Docker 容器的 uvicorn 使用 `--forwarded-allow-ips=*`，因为经 Docker NAT 后宿主 Caddy 的来源地址不是回环地址；容器端口本身只发布在 `127.0.0.1`，外部无法直连。若你把容器端口改成 `0.0.0.0` 暴露，必须收紧该参数，或改由网关统一限流。
 
 ## 日常运维
 

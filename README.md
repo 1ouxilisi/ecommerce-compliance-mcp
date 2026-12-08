@@ -50,20 +50,23 @@ ecommerce-compliance-mcp/
 │   └── cases/                # 95 条规则层用例 + 语义/红队用例
 ├── scripts/
 │   ├── build_rules.py        # 从规则源生成合并规则库
-│   └── evaluate.py           # 规则层评测，生成 reports/BENCHMARK.md
+│   ├── evaluate.py           # 规则层评测，生成 reports/BENCHMARK.md
+│   └── docker_smoke.py       # 构建 api/mcp 镜像并跑容器验收
 ├── reports/
 │   └── BENCHMARK.md          # 最新评测结果
 ├── docs/
 │   ├── api-spec.md           # REST 接口契约
-│   └── mcp.md                # MCP 接入说明
+│   ├── mcp.md                # MCP 接入说明
+│   └── docker.md             # Docker 构建、运行与排错
 ├── deploy/
 │   ├── README.md             # 生产部署手册（systemd + Caddy）
 │   ├── Caddyfile
 │   ├── ecommerce-compliance.service
 │   └── ecommerce-compliance.env.example
 ├── tests/                    # 引擎 + 接口 + MCP 自动化用例
-├── Dockerfile
+├── Dockerfile                # api / mcp 双 target
 ├── docker-compose.yml
+├── .env.example
 ├── requirements.txt
 └── requirements-mcp.txt
 ```
@@ -96,11 +99,19 @@ python -m app.mcp_server
 ## Docker 部署
 
 ```bash
+cp .env.example .env          # 填写 API_KEY；本机调试可留空
 docker compose up -d --build
+docker compose ps
 curl http://127.0.0.1:8000/healthz
 ```
 
-镜像内置 `HEALTHCHECK`，默认以非 root 用户运行；端口只绑定 `127.0.0.1`，公网入口由 Nginx/Caddy 负责。完整的服务器部署步骤见 [`deploy/README.md`](deploy/README.md)。
+需要 MCP streamable-http 时加 `--profile mcp`：
+
+```bash
+docker compose --profile mcp up -d --build
+```
+
+镜像分 `api` / `mcp` 两个 target，均以非 root 用户运行；端口只绑定 `127.0.0.1`，公网入口由 Nginx/Caddy 负责。Docker daemon 可用时，执行 `python scripts/docker_smoke.py` 可完成构建、启动、鉴权、检测与 MCP 端口的一键验收。完整说明见 [`docs/docker.md`](docs/docker.md)，服务器部署步骤见 [`deploy/README.md`](deploy/README.md)。
 
 ## 环境变量
 
@@ -154,10 +165,11 @@ curl -X POST https://你的域名/api/v1/ecommerce/compliance/check/batch \
 
 ## 更新日志
 
+- v0.4.1 2026-12-08：Docker 拆成 `api` / `mcp` 双 target，补非 root、只读文件系统、健康检查、MCP 端口映射与一键冒烟脚本；修正 `MCP_HOST` / `MCP_PORT` 未生效的问题；REST 启动加反向代理头信任，限流按真实客户端 IP
 - v0.4.0 2026-12-08：规则库升级到 v1.6（24 类 / 371 词 / 34 正则），新增全半角与插字归一化、正则匹配、「第一」序数消歧、行业与平台规则过滤；随仓库提供 95 条评测集，规则层 95/95、误报 0/35
 - v0.3.0 2026-12-08：新增 MCP 服务器（stdio / streamable-http），提供单条检测、批量检测、规则查询三个工具；抽取 REST 与 MCP 共用的服务层
 - v0.2.0 2026-12-08：新增批量检测接口（≤50 条/次，含汇总统计）与规则查询接口；`/healthz` 增加 `service_version`
-- v0.1.1 2026-12-08：落地 FastAPI 服务与 Docker 镜像；规则库把单字「最」「第一」收敛为词组匹配（5 类 / 60 词），避免「最近」「第一步」误报；新增鉴权（1004）与限流（1003）
+- v0.1.1 2026-12-08：落地 FastAPI 服务与 Docker 构建文件；规则库把单字「最」「第一」收敛为词组匹配（5 类 / 60 词），避免「最近」「第一步」误报；新增鉴权（1004）与限流（1003）
 - v0.1 2026-12-08：初始版本，5 大类基础电商营销违规规则库与接口契约
 
 ## 授权说明
