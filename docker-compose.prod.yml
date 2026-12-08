@@ -1,0 +1,104 @@
+# 生产入口：Caddy 终结 TLS，API 与 MCP 只在内部网络监听，不发布宿主端口。
+# 用法：
+#   cp .env.example .env   # 填 API_KEY、API_DOMAIN、MCP_DOMAIN
+#   docker compose -f docker-compose.prod.yml up -d --build
+name: ecommerce-compliance-mcp-prod
+
+services:
+  api:
+    build:
+      context: .
+      target: api
+      args:
+        APP_VERSION: "0.4.1"
+    image: ecommerce-compliance-mcp:0.4.1
+    environment:
+      RULES_PATH: /app/rules/ecommerce_rules.json
+      MAX_TEXT_LENGTH: "5000"
+      MAX_BATCH_SIZE: "50"
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-60}"
+      API_KEY: "${API_KEY:?API_KEY is required}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+  mcp:
+    build:
+      context: .
+      target: mcp
+      args:
+        APP_VERSION: "0.4.1"
+    image: ecommerce-compliance-mcp:0.4.1-mcp
+    environment:
+      RULES_PATH: /app/rules/ecommerce_rules.json
+      MAX_TEXT_LENGTH: "5000"
+      MAX_BATCH_SIZE: "50"
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      api:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: "${API_DOMAIN:-api.localhost}"
+      MCP_DOMAIN: "${MCP_DOMAIN:-mcp.localhost}"
+    volumes:
+      - ./deploy/Caddyfile.docker:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

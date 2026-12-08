@@ -135,6 +135,19 @@ docker compose up -d --build
 
 反向代理需转发 `X-Forwarded-For`；API 启动命令已带 `--proxy-headers --forwarded-allow-ips=*`，且容器端口只发布到宿主机 `127.0.0.1`，因此限流可以按真实客户端 IP 计数。完整的 Caddy、systemd、验收步骤见 [`deploy/README.md`](../deploy/README.md)。
 
+### 6.1 Docker Compose + Caddy 生产入口
+
+如果不想在宿主机另装 Caddy，可以直接用 `docker-compose.prod.yml`：
+
+```bash
+cp .env.example .env
+# 填 API_KEY、API_DOMAIN、MCP_DOMAIN
+docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.prod.yml ps
+```
+
+这个文件只发布 Caddy 的 `80/443`，API 与 MCP 只在内部网络监听；Caddy 配置在 `deploy/Caddyfile.docker`，证书存在 `caddy_data` 卷。默认域名是 `api.localhost` / `mcp.localhost`，公网部署必须改成真实域名。
+
 ## 7. 常用运维
 
 ```bash

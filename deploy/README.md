@@ -107,6 +107,20 @@ docker compose --profile mcp up -d --build
 
 注意：Docker 容器的 uvicorn 使用 `--forwarded-allow-ips=*`，因为经 Docker NAT 后宿主 Caddy 的来源地址不是回环地址；容器端口本身只发布在 `127.0.0.1`，外部无法直连。若你把容器端口改成 `0.0.0.0` 暴露，必须收紧该参数，或改由网关统一限流。
 
+### Docker + Caddy（生产入口）
+
+`docker-compose.prod.yml` 把 API、MCP 放进内部网络，只由 Caddy 暴露 80/443；API 和 MCP 不再发布宿主端口。适合一台能运行 Docker 的 Linux 主机。
+
+```bash
+cp .env.example .env
+# 填 API_KEY、API_DOMAIN、MCP_DOMAIN；两个域名都解析到本机
+docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.prod.yml ps
+curl -s https://你的API域名/healthz
+```
+
+Caddy 会自动申请并续期 TLS，证书数据存在 `caddy_data` 卷。`deploy/Caddyfile.docker` 默认使用 `api.localhost` / `mcp.localhost`（内部 CA），本地调试可直接用；公网部署必须换成真实域名。MCP 端点为 `https://你的MCP域名/mcp`，它本身没有 API Key 鉴权，公网使用时必须在网关层加访问控制。
+
 ## 日常运维
 
 ```bash

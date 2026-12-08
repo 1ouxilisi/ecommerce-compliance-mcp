@@ -113,6 +113,15 @@ docker compose --profile mcp up -d --build
 
 镜像分 `api` / `mcp` 两个 target，均以非 root 用户运行；端口只绑定 `127.0.0.1`，公网入口由 Nginx/Caddy 负责。Docker daemon 可用时，执行 `python scripts/docker_smoke.py` 可完成构建、启动、鉴权、检测与 MCP 端口的一键验收。完整说明见 [`docs/docker.md`](docs/docker.md)，服务器部署步骤见 [`deploy/README.md`](deploy/README.md)。
 
+需要 Caddy 直接接管 TLS 时，用生产入口文件：
+
+```bash
+cp .env.example .env          # 填 API_KEY、API_DOMAIN、MCP_DOMAIN
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+这个文件只发布 Caddy 的 80/443，API 与 MCP 不暴露宿主端口；配置在 `deploy/Caddyfile.docker`。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
