@@ -54,6 +54,7 @@ ecommerce-compliance-mcp/
 │   ├── evaluate.py           # 规则层评测，生成 reports/BENCHMARK.md
 │   ├── docker_smoke.py       # 构建 api/mcp 镜像并跑容器验收
 │   ├── wsl-docker-up.ps1     # WSL Docker 启动并保活，支持 -Prod
+│   ├── install-autostart.ps1 # 写入 HKCU Run 登录自启，支持 -Remove
 │   └── backup.ps1            # 备份 compose、规则、部署配置与文档
 ├── reports/
 │   └── BENCHMARK.md          # 最新评测结果

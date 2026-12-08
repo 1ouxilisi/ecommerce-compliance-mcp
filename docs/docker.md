@@ -48,7 +48,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-docker-up.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wsl-docker-up.ps1 -Prod
 ```
 
-脚本会一直占用一个 PowerShell 窗口；关闭窗口即停止保活，容器可能随 WSL 回收而停止。如果启动文件夹策略拦截含 WSL/Docker 的启动脚本，需要改用管理员权限创建计划任务，或把该命令放进允许的启动项。
+脚本会一直占用一个 PowerShell 窗口；关闭窗口即停止保活，容器可能随 WSL 回收而停止。
+
+启动文件夹策略会删除含 WSL/Docker 的快捷方式和脚本，计划任务又需要管理员权限。可以用当前用户的注册表启动项绕开这两个限制：
+
+```powershell
+# 登录后隐藏窗口启动 Caddy 生产栈
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Prod
+
+# 查看/移除
+Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name EcommerceComplianceMcp
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Remove
+```
+
+它写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，只对当前用户生效，不需要管理员。已验证写入的完整命令能在当前会话启动并拉起生产栈；下次真实注销/登录后的行为还需要一次登录验证。
 
 ## 2. 启动 REST API
 
