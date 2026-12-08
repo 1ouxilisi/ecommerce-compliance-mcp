@@ -150,6 +150,16 @@ docker compose -f docker-compose.prod.yml ps
 
 这个文件只发布 Caddy 的 `80/443`，API 与 MCP 只在内部网络监听；Caddy 配置在 `deploy/Caddyfile.docker`，证书存在 `caddy_data` 卷。默认域名是 `api.localhost` / `mcp.localhost`，公网部署必须改成真实域名。MCP 请求需要 `Authorization: Bearer <MCP_TOKEN>`，否则 Caddy 返回 401。
 
+### 6.2 Prometheus 指标
+
+API 暴露 `/metrics`，输出请求数、检测数、5xx 数、运行时长和规则规模：
+
+```bash
+curl -H "X-API-Key: $API_KEY" http://127.0.0.1:18000/metrics
+```
+
+设置 `API_KEY` 后该端点同样受 `X-API-Key` 保护；生产入口可用 `https://api.localhost/metrics`（本地内部 CA 需 `-k`）。指标是单进程内存计数，重启归零，适合直接接 Prometheus 或轻量巡检脚本。
+
 ## 7. 常用运维
 
 ```bash

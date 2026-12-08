@@ -78,6 +78,18 @@ def test_healthz(client: TestClient) -> None:
     assert body["patterns"] == 34
 
 
+def test_metrics_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("API_KEY", "test-key")
+    with TestClient(app) as secured:
+        assert secured.get("/metrics").status_code == 401
+
+        resp = secured.get("/metrics", headers={"X-API-Key": "test-key"})
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/plain")
+        assert "ecommerce_compliance_info" in resp.text
+        assert "ecommerce_compliance_rules" in resp.text
+
+
 def test_batch_success(client: TestClient) -> None:
     body = client.post(
         BATCH_URL,

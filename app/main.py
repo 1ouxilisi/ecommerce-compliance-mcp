@@ -11,10 +11,11 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from . import __version__
 from .engine import ComplianceEngine, load_rules
+from .metrics import Metrics
 from .ratelimit import SlidingWindowLimiter
 from .schemas import BatchCheckRequest, CheckOptions, CheckRequest
 from .service import CheckInputError, build_batch_result, rules_summary, validate_text
@@ -53,6 +54,7 @@ async def lifespan(app: FastAPI):
     app.state.max_batch_size = _env_int("MAX_BATCH_SIZE", 50)
     app.state.api_key = os.getenv("API_KEY", "").strip()
     app.state.limiter = SlidingWindowLimiter(_env_int("RATE_LIMIT_PER_MINUTE", 10))
+    app.state.metrics = Metrics()
     logger.info(
         "rules loaded: version=%s groups=%d keywords=%d",
         ruleset.version,
@@ -74,7 +76,8 @@ app = FastAPI(
 async def api_key_guard(request: Request, call_next):
     """设置 API_KEY 环境变量后，对 /api/* 启用 X-API-Key 校验。"""
     api_key = getattr(request.app.state, "api_key", "")
-    if api_key and request.url.path.startswith("/api/"):
+    path = request.url.path
+    if api_key and (path.startswith("/api/") or path == "/metrics"):
         if request.headers.get("x-api-key") != api_key:
             return error_response(1004, "unauthorized", status_code=401)
     return await call_next(request)
@@ -95,6 +98,29 @@ async def rate_limit_guard(request: Request, call_next):
                 headers={"Retry-After": str(retry_after)},
             )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def metrics_guard(request: Request, call_next):
+    """记录请求、检测次数和 5xx 错误，供 /metrics 暴露。"""
+    metrics: Metrics | None = getattr(request.app.state, "metrics", None)
+    if metrics is not None:
+        path = request.url.path
+        metrics.record_request(
+            is_check=path in (
+                "/api/v1/ecommerce/compliance/check",
+                "/api/v1/ecommerce/compliance/check/batch",
+            )
+        )
+    try:
+        response = await call_next(request)
+    except Exception:
+        if metrics is not None:
+            metrics.record_error()
+        raise
+    if metrics is not None and response.status_code >= 500:
+        metrics.record_error()
+    return response
 
 
 app.add_middleware(
@@ -131,6 +157,36 @@ async def root() -> dict[str, Any]:
 async def healthz(request: Request) -> dict[str, Any]:
     ruleset = request.app.state.engine.ruleset
     return {"status": "ok", "service_version": __version__, **ruleset.metadata()}
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics_endpoint(request: Request) -> PlainTextResponse:
+    metrics: Metrics = request.app.state.metrics
+    snapshot = metrics.snapshot()
+    meta = request.app.state.engine.ruleset.metadata()
+    lines = [
+        "# HELP ecommerce_compliance_http_requests_total Total HTTP requests.",
+        "# TYPE ecommerce_compliance_http_requests_total counter",
+        f"ecommerce_compliance_http_requests_total {int(snapshot['requests_total'])}",
+        "# HELP ecommerce_compliance_http_errors_total Total HTTP 5xx responses.",
+        "# TYPE ecommerce_compliance_http_errors_total counter",
+        f"ecommerce_compliance_http_errors_total {int(snapshot['errors_total'])}",
+        "# HELP ecommerce_compliance_checks_total Total compliance check requests.",
+        "# TYPE ecommerce_compliance_checks_total counter",
+        f"ecommerce_compliance_checks_total {int(snapshot['checks_total'])}",
+        "# HELP ecommerce_compliance_uptime_seconds Process uptime in seconds.",
+        "# TYPE ecommerce_compliance_uptime_seconds gauge",
+        f"ecommerce_compliance_uptime_seconds {snapshot['uptime_seconds']:.3f}",
+        "# HELP ecommerce_compliance_rules Loaded rule counts.",
+        "# TYPE ecommerce_compliance_rules gauge",
+        f'ecommerce_compliance_rules{{kind="groups"}} {meta["groups"]}',
+        f'ecommerce_compliance_rules{{kind="keywords"}} {meta["keywords"]}',
+        f'ecommerce_compliance_rules{{kind="patterns"}} {meta["patterns"]}',
+        "# HELP ecommerce_compliance_info Service build information.",
+        "# TYPE ecommerce_compliance_info gauge",
+        f'ecommerce_compliance_info{{version="{__version__}",rule_version="{meta["rule_version"]}"}} 1',
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n")
 
 
 @app.post("/api/v1/ecommerce/compliance/check")

@@ -38,6 +38,7 @@
 ecommerce-compliance-mcp/
 ├── app/
 │   ├── main.py               # FastAPI 入口，单条/批量/规则接口与中间件
+│   ├── metrics.py            # 进程内请求/检测计数，供 /metrics 暴露
 │   ├── mcp_server.py         # MCP 入口，stdio / streamable-http
 │   ├── service.py            # REST 与 MCP 共用的校验与结果组装
 │   ├── engine.py             # 规则加载、归一化匹配、正则与区间去重
@@ -82,6 +83,7 @@ uvicorn app.main:app --reload --port 8000
 
 - 接口文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/healthz>
+- 指标：<http://127.0.0.1:8000/metrics>（设置 `API_KEY` 后需带 `X-API-Key`）
 - 跑测试：`python -m pytest`
 - 跑规则层评测：`python scripts/evaluate.py --out reports/BENCHMARK.md`
 
