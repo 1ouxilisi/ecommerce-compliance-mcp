@@ -84,7 +84,7 @@ Windows 把 `command` 换成 `C:\\path\\to\\.venv\\Scripts\\python.exe`，`PYTHO
 MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8001 python -m app.mcp_server
 ```
 
-默认端点为 `http://127.0.0.1:8001/mcp`。该模式没有内置鉴权，只建议绑定回环地址或放在带鉴权的反向代理后面；对外提供常规 API 时优先用 REST 服务。
+默认端点为 `http://127.0.0.1:8001/mcp`。该模式本身没有内置鉴权，只建议绑定回环地址；如果走 `docker-compose.prod.yml`，Caddy 网关会校验 `Authorization: Bearer $MCP_TOKEN`，客户端必须带这个请求头。
 
 `MCP_HOST` / `MCP_PORT` 由 `app/mcp_server.py` 显式读取并覆盖 FastMCP 设置，因此不要求调用方再设置 `FASTMCP_*`。如果反代使用域名访问，需要额外配置 FastMCP 的 `transport_security` 允许该 Host，否则会被 DNS rebinding 保护拒绝。
 
@@ -94,3 +94,13 @@ Docker 方式：
 docker compose --profile mcp up -d --build
 # 端点：http://127.0.0.1:8001/mcp
 ```
+
+生产入口：
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build
+# 端点：https://你的 MCP 域名/mcp
+# 请求头：Authorization: Bearer <MCP_TOKEN>
+```
+
+`MCP_TOKEN` 在 `.env` 中配置；Caddy 对缺失或错误的 Bearer Token 直接返回 401，不会转发到 MCP 容器。

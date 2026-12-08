@@ -141,12 +141,12 @@ docker compose up -d --build
 
 ```bash
 cp .env.example .env
-# 填 API_KEY、API_DOMAIN、MCP_DOMAIN
+# 填 API_KEY、MCP_TOKEN、API_DOMAIN、MCP_DOMAIN
 docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml ps
 ```
 
-这个文件只发布 Caddy 的 `80/443`，API 与 MCP 只在内部网络监听；Caddy 配置在 `deploy/Caddyfile.docker`，证书存在 `caddy_data` 卷。默认域名是 `api.localhost` / `mcp.localhost`，公网部署必须改成真实域名。
+这个文件只发布 Caddy 的 `80/443`，API 与 MCP 只在内部网络监听；Caddy 配置在 `deploy/Caddyfile.docker`，证书存在 `caddy_data` 卷。默认域名是 `api.localhost` / `mcp.localhost`，公网部署必须改成真实域名。MCP 请求需要 `Authorization: Bearer <MCP_TOKEN>`，否则 Caddy 返回 401。
 
 ## 7. 常用运维
 

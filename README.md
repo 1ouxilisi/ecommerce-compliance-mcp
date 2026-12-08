@@ -116,11 +116,11 @@ docker compose --profile mcp up -d --build
 需要 Caddy 直接接管 TLS 时，用生产入口文件：
 
 ```bash
-cp .env.example .env          # 填 API_KEY、API_DOMAIN、MCP_DOMAIN
+cp .env.example .env          # 填 API_KEY、MCP_TOKEN、API_DOMAIN、MCP_DOMAIN
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-这个文件只发布 Caddy 的 80/443，API 与 MCP 不暴露宿主端口；配置在 `deploy/Caddyfile.docker`。
+这个文件只发布 Caddy 的 80/443，API 与 MCP 不暴露宿主端口；配置在 `deploy/Caddyfile.docker`。MCP 请求需带 `Authorization: Bearer <MCP_TOKEN>`。
 
 ## 环境变量
 

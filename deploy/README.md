@@ -113,13 +113,13 @@ docker compose --profile mcp up -d --build
 
 ```bash
 cp .env.example .env
-# 填 API_KEY、API_DOMAIN、MCP_DOMAIN；两个域名都解析到本机
+# 填 API_KEY、MCP_TOKEN、API_DOMAIN、MCP_DOMAIN；两个域名都解析到本机
 docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml ps
 curl -s https://你的API域名/healthz
 ```
 
-Caddy 会自动申请并续期 TLS，证书数据存在 `caddy_data` 卷。`deploy/Caddyfile.docker` 默认使用 `api.localhost` / `mcp.localhost`（内部 CA），本地调试可直接用；公网部署必须换成真实域名。MCP 端点为 `https://你的MCP域名/mcp`，它本身没有 API Key 鉴权，公网使用时必须在网关层加访问控制。
+Caddy 会自动申请并续期 TLS，证书数据存在 `caddy_data` 卷。`deploy/Caddyfile.docker` 默认使用 `api.localhost` / `mcp.localhost`（内部 CA），本地调试可直接用；公网部署必须换成真实域名。MCP 端点为 `https://你的MCP域名/mcp`，请求需带 `Authorization: Bearer <MCP_TOKEN>`；缺失或错误会由 Caddy 返回 401。
 
 ## 日常运维
 

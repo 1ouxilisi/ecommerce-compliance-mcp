@@ -20,6 +20,11 @@
 }
 
 {$MCP_DOMAIN:mcp.localhost} {
+	@unauthorized {
+		not header Authorization "Bearer {$MCP_TOKEN}"
+	}
+	respond @unauthorized "unauthorized" 401
+
 	reverse_proxy mcp:8001
 
 	header {
