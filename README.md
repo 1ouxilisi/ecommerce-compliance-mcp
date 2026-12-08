@@ -4,23 +4,32 @@
 
 ## 核心检测维度
 
-全部对应现行法规与平台公开规则，可作为企业内部风控参考依据：
+规则库 v1.6，24 个规则组、371 个词条、34 条正则，全部对应现行法规与平台公开规则：
 
-1. **绝对化用语违规**：覆盖最高级、极限词及口语化变体，依据《广告法》第九条
-2. **虚假功效宣传**：普通商品宣称医疗功效、无依据承诺效果，依据《广告法》第二十八条
-3. **价格促销违规**：虚构原价、虚假限时促销、误导性价格表述，依据《价格法》第十四条
-4. **诱导类违规**：诱导站外交易、虚假互动引导、胁迫式营销，依据电商平台管理规范
-5. **资质引证违规**：虚构认证、销量数据，冒用权威机构背书，依据《广告法》第十一条
+1. **绝对化与极限表述**：绝对化用语、泛化最高级，依据《广告法》第九条
+2. **虚假与承诺类**：虚假/误导宣传、升值/投资承诺、速效/时效断言，依据《广告法》第二十八条等
+3. **医疗与迷信功效**：医疗/功效宣称、迷信/伪科学功效，依据《广告法》第十七条、第九条
+4. **站外导流与违规交易**：抖音、快手、视频号、淘宝四平台独立词表
+5. **诱导互动与低价叫卖**：点赞抽奖、评论扣 1、家人们/全网最低等
+6. **价格与资质举证**：原价/划线价需真实记录，认证/专利/专家推荐需可出示证明
+7. **行业专项**：翡翠（升值捡漏、夸饰品相、术语提示）、化妆品（医疗作用、速效安全、贬低同类）、食品（疾病治疗、安全断言、医疗代言）
+
+支持按 `industry`（general / jadeite / cosmetics / food）与 `platform`（douyin / kuaishou / shipinhao / taobao）加载对应规则。
 
 ## 公开评测基准
 
-| 数据集类型 | 规模 | 说明 |
-|---|---|---|
-| 回归测试集 | 260 条 | 覆盖 5 大类标注样本，含合规对照组，验证基础准确率 |
-| 影子测试集 | 95 条 | 口语化擦边难例、长上下文语义违规、变体表述，验证泛化能力 |
+规则层 95 条用例随仓库提供，可一键复跑：
 
-- 明确违规表述准确率 ≥ 92%（基于上述回归集，数据集单独维护、不在本仓库分发）
-- 典型误判场景：长文本隐晦语义擦边、行业专属黑话暂无法全覆盖
+| 指标 | 结果 |
+|---|---|
+| 整体通过率 | 100.0%（95/95） |
+| 高危样本检出率 | 100.0%（51/51） |
+| 干净样本误报率 | 0.0%（0/35） |
+| expect_any 覆盖 | 32/32 |
+
+- 用例构成：良性 40 条（含合规对照、英文良性、序数消歧）、对抗 55 条（绝对化、医疗功效、站改导流、变体绕过、行业专项）
+- 另附 14 条语义暗示与 20 条红队用例，属 LLM 语义层范围，规则层不纳入通过率
+- 复跑：`python scripts/evaluate.py --out reports/BENCHMARK.md`
 
 ## 项目结构
 
@@ -30,11 +39,19 @@ ecommerce-compliance-mcp/
 │   ├── main.py               # FastAPI 入口，单条/批量/规则接口与中间件
 │   ├── mcp_server.py         # MCP 入口，stdio / streamable-http
 │   ├── service.py            # REST 与 MCP 共用的校验与结果组装
-│   ├── engine.py             # 规则加载、最长匹配、结构化输出
+│   ├── engine.py             # 规则加载、归一化匹配、正则与区间去重
+│   ├── normalize.py          # 全半角/繁体/插字/emoji 归一化
 │   ├── ratelimit.py          # 单实例滑动窗口限流
 │   └── schemas.py            # 请求模型
 ├── rules/
-│   └── ecommerce_rules.json  # 规则库 v0.1.1（5 类 / 60 词）
+│   └── ecommerce_rules.json  # 规则库 v1.6（24 类 / 371 词 / 34 正则）
+├── evals/
+│   └── cases/                # 95 条规则层用例 + 语义/红队用例
+├── scripts/
+│   ├── build_rules.py        # 从规则源生成合并规则库
+│   └── evaluate.py           # 规则层评测，生成 reports/BENCHMARK.md
+├── reports/
+│   └── BENCHMARK.md          # 最新评测结果
 ├── docs/
 │   ├── api-spec.md           # REST 接口契约
 │   └── mcp.md                # MCP 接入说明
@@ -62,6 +79,7 @@ uvicorn app.main:app --reload --port 8000
 - 接口文档：<http://127.0.0.1:8000/docs>
 - 健康检查：<http://127.0.0.1:8000/healthz>
 - 跑测试：`python -m pytest`
+- 跑规则层评测：`python scripts/evaluate.py --out reports/BENCHMARK.md`
 
 ## MCP 接入
 
@@ -72,7 +90,7 @@ pip install -r requirements-mcp.txt
 python -m app.mcp_server
 ```
 
-提供 `check_compliance`、`check_compliance_batch`、`list_compliance_rules` 三个工具，默认 stdio。客户端配置、返回示例与 HTTP 传输说明见 [`docs/mcp.md`](docs/mcp.md)。
+提供 `check_compliance`、`check_compliance_batch`、`list_compliance_rules` 三个工具，均支持 `industry` 与 `platform` 参数，默认 stdio。客户端配置、返回示例与 HTTP 传输说明见 [`docs/mcp.md`](docs/mcp.md)。
 
 ## Docker 部署
 
@@ -106,6 +124,7 @@ curl http://127.0.0.1:8000/healthz
 - 请求方式：POST
 - 限流：默认 10 次/分钟/IP（可配置）
 - 鉴权：启用 `API_KEY` 后需带 `X-API-Key`
+- 可选参数：`options.industry`（默认 `general`）、`options.platform`（默认 `douyin`）
 
 ### 请求示例
 
@@ -113,7 +132,7 @@ curl http://127.0.0.1:8000/healthz
 curl -X POST https://你的域名/api/v1/ecommerce/compliance/check \
   -H "Content-Type: application/json" \
   -H "X-API-Key: 你的key" \
-  -d '{"text": "这款产品全网最低价，七天根治问题"}'
+  -d '{"text": "这款产品全网最低价，七天根治问题", "options": {"industry": "cosmetics", "platform": "douyin"}}'
 
 # 批量检测（单次 ≤ 50 条）
 curl -X POST https://你的域名/api/v1/ecommerce/compliance/check/batch \
@@ -130,10 +149,11 @@ curl -X POST https://你的域名/api/v1/ecommerce/compliance/check/batch \
 
 ✅ 适用：直播口播脚本、短视频文案、商品详情、客服自动回复、Agent 营销内容预审
 
-❌ 不适用：专业法律合规判定、药品/医疗器械/保健食品专项合规、多语种检测
+❌ 不适用：专业法律合规判定、药品/医疗器械专项审查、多语种检测；保健食品只覆盖规则层明确违规话术，不判断备案范围
 
 ## 更新日志
 
+- v0.4.0 2026-12-08：规则库升级到 v1.6（24 类 / 371 词 / 34 正则），新增全半角与插字归一化、正则匹配、「第一」序数消歧、行业与平台规则过滤；随仓库提供 95 条评测集，规则层 95/95、误报 0/35
 - v0.3.0 2026-12-08：新增 MCP 服务器（stdio / streamable-http），提供单条检测、批量检测、规则查询三个工具；抽取 REST 与 MCP 共用的服务层
 - v0.2.0 2026-12-08：新增批量检测接口（≤50 条/次，含汇总统计）与规则查询接口；`/healthz` 增加 `service_version`
 - v0.1.1 2026-12-08：落地 FastAPI 服务与 Docker 镜像；规则库把单字「最」「第一」收敛为词组匹配（5 类 / 60 词），避免「最近」「第一步」误报；新增鉴权（1004）与限流（1003）

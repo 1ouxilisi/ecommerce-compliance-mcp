@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .engine import ComplianceEngine, load_rules
 from .ratelimit import SlidingWindowLimiter
-from .schemas import BatchCheckRequest, CheckRequest
+from .schemas import BatchCheckRequest, CheckOptions, CheckRequest
 from .service import CheckInputError, build_batch_result, rules_summary, validate_text
 
 logger = logging.getLogger("ecommerce_compliance")
@@ -137,30 +137,40 @@ async def healthz(request: Request) -> dict[str, Any]:
 async def check(payload: CheckRequest, request: Request) -> Any:
     text = payload.text
     max_length: int = request.app.state.max_text_length
+    options = payload.options or CheckOptions()
 
     try:
         validate_text(text, max_length)
+        data = request.app.state.engine.check(
+            text,
+            return_suggestion=options.return_suggestion,
+            industry=options.industry,
+            platform=options.platform,
+        )
     except CheckInputError as exc:
         return error_response(1001, str(exc))
-
-    return_suggestion = True if payload.options is None else payload.options.return_suggestion
-    data = request.app.state.engine.check(text, return_suggestion=return_suggestion)
+    except ValueError as exc:
+        return error_response(1002, str(exc))
     return {"code": 0, "msg": "success", "data": data}
 
 
 @app.post("/api/v1/ecommerce/compliance/check/batch")
 async def check_batch(payload: BatchCheckRequest, request: Request) -> Any:
-    return_suggestion = True if payload.options is None else payload.options.return_suggestion
+    options = payload.options or CheckOptions()
     try:
         data = build_batch_result(
             request.app.state.engine,
             payload.texts,
             max_length=request.app.state.max_text_length,
             max_batch=request.app.state.max_batch_size,
-            return_suggestion=return_suggestion,
+            return_suggestion=options.return_suggestion,
+            industry=options.industry,
+            platform=options.platform,
         )
     except CheckInputError as exc:
         return error_response(1001, str(exc))
+    except ValueError as exc:
+        return error_response(1002, str(exc))
     return {"code": 0, "msg": "success", "data": data}
 
 

@@ -13,7 +13,7 @@ pip install -r requirements-mcp.txt
 python -m app.mcp_server
 ```
 
-MCP 进程复用与 REST 相同的规则库和检测逻辑，默认读取 `rules/ecommerce_rules.json`，可用 `RULES_PATH` 指向其他规则文件。
+MCP 进程复用与 REST 相同的规则库（v1.6，24 类）和检测逻辑，默认读取 `rules/ecommerce_rules.json`，可用 `RULES_PATH` 指向其他规则文件。
 
 ## 客户端配置
 
@@ -40,9 +40,11 @@ Windows 把 `command` 换成 `C:\\path\\to\\.venv\\Scripts\\python.exe`，`PYTHO
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `check_compliance` | `text`、`return_suggestion` | 单条检测，返回风险等级、命中词、位置与建议 |
-| `check_compliance_batch` | `texts`、`return_suggestion` | 批量检测，单次最多 50 条，返回逐条结果与汇总 |
-| `list_compliance_rules` | 无 | 查询规则版本、类目、法规依据与词条数量 |
+| `check_compliance` | `text`、`return_suggestion`、`industry`、`platform` | 单条检测，返回风险等级、命中词、位置与建议 |
+| `check_compliance_batch` | `texts`、`return_suggestion`、`industry`、`platform` | 批量检测，单次最多 50 条，返回逐条结果与汇总 |
+| `list_compliance_rules` | 无 | 查询规则版本、类目、法规依据与词条/正则数量 |
+
+`industry` 可选 `general` / `jadeite` / `cosmetics` / `food`，`platform` 可选 `douyin` / `kuaishou` / `shipinhao` / `taobao`，默认 `general` + `douyin`。
 
 ### check_compliance 返回示例
 
@@ -53,16 +55,17 @@ Windows 把 `command` 换成 `C:\\path\\to\\.venv\\Scripts\\python.exe`，`PYTHO
   "hit_count": 1,
   "hit_rules": [
     {
-      "type": "false_efficacy",
-      "name": "虚假功效宣传",
+      "type": "medical_efficacy",
+      "name": "医疗/功效宣称",
+      "scope": "all",
       "risk_level": "high",
       "keyword": "根治",
       "position": [6, 8],
-      "description": "普通商品宣称医疗功效，或无依据承诺效果",
-      "legal_basis": "《广告法》第二十八条"
+      "description": "非医疗/保健食品不得宣称疾病治疗或保健功效，删除功效表述。",
+      "legal_basis": "《广告法》第17条/《食品安全法》"
     }
   ],
-  "suggestion": "1. 删除「根治」等功效承诺，普通商品不得宣称医疗效果"
+  "suggestion": "1. 医疗/功效宣称：非医疗/保健食品不得宣称疾病治疗或保健功效，删除功效表述"
 }
 ```
 
@@ -72,7 +75,8 @@ Windows 把 `command` 换成 `C:\\path\\to\\.venv\\Scripts\\python.exe`，`PYTHO
 
 - 单条文本上限 5000 字（`MAX_TEXT_LENGTH`），批量上限 50 条（`MAX_BATCH_SIZE`）。
 - 输入为空或超长时工具返回 `isError: true`，错误信息包含具体下标。
-- 检测是确定性关键词匹配，不调用大模型；不覆盖隐晦语义擦边、行业黑话与多语种。
+- 检测是确定性关键词与正则匹配，不调用大模型；不覆盖隐晦语义擦边、谐音暗示与多语种。
+- 规则层基准：95 条用例 95/95、误报 0/35，可用 `python scripts/evaluate.py` 复跑。
 
 ## HTTP 传输（可选）
 

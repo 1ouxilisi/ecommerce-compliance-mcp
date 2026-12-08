@@ -13,9 +13,12 @@ def engine() -> ComplianceEngine:
 
 
 def test_rules_metadata(engine: ComplianceEngine) -> None:
-    assert engine.ruleset.version == "v0.1.1"
-    assert len(engine.ruleset.groups) == 5
-    assert engine.ruleset.keyword_count >= 50
+    assert engine.ruleset.version == "v1.6"
+    assert len(engine.ruleset.groups) == 24
+    assert engine.ruleset.keyword_count == 371
+    assert engine.ruleset.pattern_count == 34
+    assert engine.ruleset.industries == ("cosmetics", "food", "general", "jadeite")
+    assert set(engine.ruleset.platforms) == {"douyin", "kuaishou", "shipinhao", "taobao"}
 
 
 def test_sample_text_hits(engine: ComplianceEngine) -> None:
@@ -23,11 +26,10 @@ def test_sample_text_hits(engine: ComplianceEngine) -> None:
 
     assert data["risk_level"] == "high"
     assert data["is_compliant"] is False
-    assert data["hit_count"] == 3
+    assert data["hit_count"] == 2
     assert [(hit["keyword"], hit["position"]) for hit in data["hit_rules"]] == [
         ("根治", [6, 8]),
-        ("全网最低价", [11, 16]),
-        ("央视推荐", [17, 21]),
+        ("全网最", [11, 14]),
     ]
 
 
@@ -42,11 +44,11 @@ def test_clean_text(engine: ComplianceEngine) -> None:
 
 
 def test_longest_match_wins(engine: ComplianceEngine) -> None:
-    data = engine.check("全场全网最低价，错过再等一年")
+    data = engine.check("全场全网最便宜，错过再等一年")
 
     keywords = [hit["keyword"] for hit in data["hit_rules"]]
-    assert "全网最低价" in keywords
-    assert "全网最低" not in keywords
+    assert "全网最便宜" in keywords
+    assert "全网最" not in keywords
 
 
 def test_no_superlative_false_positive(engine: ComplianceEngine) -> None:
@@ -55,19 +57,41 @@ def test_no_superlative_false_positive(engine: ComplianceEngine) -> None:
     assert data["hit_count"] == 0
 
 
+def test_ordinal_first_not_flagged(engine: ComplianceEngine) -> None:
+    data = engine.check("第一步先清洁，第二款颜色，第三款尺寸")
+
+    assert data["risk_level"] == "none"
+    assert data["hit_count"] == 0
+
+
+def test_ranking_first_is_flagged(engine: ComplianceEngine) -> None:
+    data = engine.check("销量第一")
+
+    assert data["risk_level"] == "high"
+    assert data["hit_rules"][0]["keyword"] == "销量第一"
+
+
+def test_normalization_bypass(engine: ComplianceEngine) -> None:
+    spaced = engine.check("最 好")
+    dotted = engine.check("NO·1")
+
+    assert spaced["risk_level"] == "high"
+    assert dotted["risk_level"] == "high"
+
+
 def test_medium_is_not_compliant(engine: ComplianceEngine) -> None:
-    data = engine.check("最后一天，仅此一次")
+    data = engine.check("原价999，现价99")
 
     assert data["risk_level"] == "medium"
     assert data["is_compliant"] is False
-    assert data["hit_count"] == 2
+    assert data["hit_count"] == 1
 
 
 def test_suggestion_deduplicates(engine: ComplianceEngine) -> None:
-    data = engine.check("根治，根治，根治")
+    data = engine.check("最好，最好")
 
-    assert data["hit_count"] == 3
-    assert data["suggestion"].count("根治") == 1
+    assert data["hit_count"] == 2
+    assert data["suggestion"].count("最好") == 1
 
 
 def test_suggestion_can_be_disabled(engine: ComplianceEngine) -> None:
@@ -82,9 +106,65 @@ def test_position_counts_unicode_chars(engine: ComplianceEngine) -> None:
     assert data["hit_rules"][0]["position"] == [1, 3]
 
 
+def test_industry_scope(engine: ComplianceEngine) -> None:
+    text = "天然翡翠A货吊坠，配鉴定证书，支持复检"
+
+    general = engine.check(text)
+    jadeite = engine.check(text, industry="jadeite")
+
+    assert general["risk_level"] == "none"
+    assert jadeite["risk_level"] == "low"
+    assert jadeite["hit_rules"][0]["type"] == "jadeite_terms"
+
+
+def test_platform_scope(engine: ComplianceEngine) -> None:
+    text = "支付宝直转，私下转账"
+
+    douyin = engine.check(text)
+    taobao = engine.check(text, platform="taobao")
+
+    assert douyin["hit_rules"][0]["type"] == "offsite_douyin"
+    assert taobao["risk_level"] == "high"
+    assert any(hit["type"] == "offsite_taobao" for hit in taobao["hit_rules"])
+
+
+def test_invalid_context_rejected(engine: ComplianceEngine) -> None:
+    with pytest.raises(ValueError, match="unsupported industry"):
+        engine.check("测试", industry="unknown")
+    with pytest.raises(ValueError, match="unsupported platform"):
+        engine.check("测试", platform="unknown")
+
+
 def test_invalid_rules_rejected(tmp_path: Path) -> None:
     bad = tmp_path / "bad.json"
     bad.write_text('{"rule_version": "x", "rule_groups": []}', encoding="utf-8")
 
     with pytest.raises(RulesError):
+        load_rules(bad)
+
+
+def test_invalid_pattern_rejected(tmp_path: Path) -> None:
+    bad = tmp_path / "bad_pattern.json"
+    bad.write_text(
+        """
+        {
+          "rule_version": "x",
+          "rule_groups": [
+            {
+              "type": "x",
+              "name": "x",
+              "scope": "all",
+              "legal_basis": "",
+              "risk_level": "high",
+              "keywords": [],
+              "patterns": ["("],
+              "description": ""
+            }
+          ]
+        }
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RulesError, match="invalid pattern"):
         load_rules(bad)

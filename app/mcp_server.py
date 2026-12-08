@@ -44,8 +44,9 @@ mcp = FastMCP(
     "ecommerce-compliance",
     instructions=(
         "电商直播话术合规校验。用于直播脚本、商品文案、短视频口播稿发布前的风险预审，"
-        "覆盖绝对化用语、虚假功效、价格促销、诱导交易、资质引证五类违规。"
-        "检测为确定性关键词匹配，不调用大模型；命中结果包含原文位置与改写建议。"
+        "规则库 v1.6 覆盖绝对化用语、虚假宣传、医疗功效、迷信功效、站外导流、诱导互动、"
+        "价格与资质举证、翡翠/化妆品/食品行业专项等 24 类违规。"
+        "检测为确定性关键词与正则匹配，不调用大模型；命中结果包含原文位置与改写建议。"
     ),
     host=os.getenv("MCP_HOST", "127.0.0.1"),
     port=_env_int("MCP_PORT", 8001),
@@ -53,23 +54,40 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-def check_compliance(text: str, return_suggestion: bool = True) -> dict[str, Any]:
+def check_compliance(
+    text: str,
+    return_suggestion: bool = True,
+    industry: str = "general",
+    platform: str = "douyin",
+) -> dict[str, Any]:
     """检测单条电商话术的合规风险。
 
     Args:
         text: 待检测文本，建议不超过 5000 字。
         return_suggestion: 是否返回改写建议，默认 true。
+        industry: 行业，可选 general / jadeite / cosmetics / food，默认 general。
+        platform: 平台，可选 douyin / kuaishou / shipinhao / taobao，默认 douyin。
 
     Returns:
         包含 risk_level（high/medium/low/none）、is_compliant、hit_count、
         hit_rules（关键词、位置、法规依据）与 suggestion 的字典。
     """
     validate_text(text, _max_text_length())
-    return get_engine().check(text, return_suggestion=return_suggestion)
+    return get_engine().check(
+        text,
+        return_suggestion=return_suggestion,
+        industry=industry,
+        platform=platform,
+    )
 
 
 @mcp.tool()
-def check_compliance_batch(texts: list[str], return_suggestion: bool = True) -> dict[str, Any]:
+def check_compliance_batch(
+    texts: list[str],
+    return_suggestion: bool = True,
+    industry: str = "general",
+    platform: str = "douyin",
+) -> dict[str, Any]:
     """批量检测多段电商话术，单次最多 50 条。
 
     适合一次检查整份直播脚本或多条商品文案。任意一条为空或超长时整批报错，
@@ -78,6 +96,8 @@ def check_compliance_batch(texts: list[str], return_suggestion: bool = True) -> 
     Args:
         texts: 待检测文本列表，顺序与返回结果一致。
         return_suggestion: 是否返回改写建议，默认 true。
+        industry: 行业，可选 general / jadeite / cosmetics / food，默认 general。
+        platform: 平台，可选 douyin / kuaishou / shipinhao / taobao，默认 douyin。
 
     Returns:
         包含 total、compliant_count、non_compliant_count、risk_level、total_hits
@@ -89,6 +109,8 @@ def check_compliance_batch(texts: list[str], return_suggestion: bool = True) -> 
         max_length=_max_text_length(),
         max_batch=_max_batch_size(),
         return_suggestion=return_suggestion,
+        industry=industry,
+        platform=platform,
     )
 
 

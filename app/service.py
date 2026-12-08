@@ -24,6 +24,8 @@ def build_batch_result(
     max_length: int,
     max_batch: int,
     return_suggestion: bool = True,
+    industry: str = "general",
+    platform: str = "douyin",
 ) -> dict[str, Any]:
     if not texts:
         raise CheckInputError("texts is empty")
@@ -36,7 +38,15 @@ def build_batch_result(
             raise CheckInputError(f"texts[{index}] exceeds {max_length} characters")
 
     results = [
-        {"index": index, **engine.check(text, return_suggestion=return_suggestion)}
+        {
+            "index": index,
+            **engine.check(
+                text,
+                return_suggestion=return_suggestion,
+                industry=industry,
+                platform=platform,
+            ),
+        }
         for index, text in enumerate(texts)
     ]
 
@@ -62,14 +72,19 @@ def rules_summary(ruleset: RuleSet) -> dict[str, Any]:
         "update_date": ruleset.update_date,
         "group_count": len(ruleset.groups),
         "keyword_count": ruleset.keyword_count,
+        "pattern_count": ruleset.pattern_count,
+        "industries": list(ruleset.industries),
+        "platforms": list(ruleset.platforms),
         "groups": [
             {
                 "type": group.type,
                 "name": group.name,
+                "scope": group.scope,
                 "legal_basis": group.legal_basis,
                 "risk_level": group.risk_level,
                 "description": group.description,
                 "keyword_count": len(group.keywords),
+                "pattern_count": len(group.patterns),
             }
             for group in ruleset.groups
         ],

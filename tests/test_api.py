@@ -22,7 +22,7 @@ def test_check_success(client: TestClient) -> None:
     assert body["code"] == 0
     assert body["msg"] == "success"
     assert body["data"]["risk_level"] == "high"
-    assert body["data"]["hit_count"] == 3
+    assert body["data"]["hit_count"] == 2
     assert body["data"]["suggestion"]
 
 
@@ -71,9 +71,11 @@ def test_healthz(client: TestClient) -> None:
     body = client.get("/healthz").json()
 
     assert body["status"] == "ok"
-    assert body["service_version"] == "0.3.0"
-    assert body["rule_version"] == "v0.1.1"
-    assert body["groups"] == 5
+    assert body["service_version"] == "0.4.0"
+    assert body["rule_version"] == "v1.6"
+    assert body["groups"] == 24
+    assert body["keywords"] == 371
+    assert body["patterns"] == 34
 
 
 def test_batch_success(client: TestClient) -> None:
@@ -137,11 +139,48 @@ def test_rules_endpoint(client: TestClient) -> None:
 
     assert body["code"] == 0
     data = body["data"]
-    assert data["rule_version"] == "v0.1.1"
-    assert data["group_count"] == 5
-    assert data["keyword_count"] == 60
-    assert len(data["groups"]) == 5
-    assert all(group["keyword_count"] > 0 for group in data["groups"])
+    assert data["rule_version"] == "v1.6"
+    assert data["group_count"] == 24
+    assert data["keyword_count"] == 371
+    assert data["pattern_count"] == 34
+    assert len(data["groups"]) == 24
+    assert all(
+        group["keyword_count"] > 0 or group["pattern_count"] > 0
+        for group in data["groups"]
+    )
+
+
+def test_industry_option(client: TestClient) -> None:
+    text = "天然翡翠A货吊坠，配鉴定证书，支持复检"
+
+    general = client.post(CHECK_URL, json={"text": text}).json()
+    jadeite = client.post(
+        CHECK_URL, json={"text": text, "options": {"industry": "jadeite"}}
+    ).json()
+
+    assert general["data"]["risk_level"] == "none"
+    assert jadeite["data"]["risk_level"] == "low"
+
+
+def test_invalid_industry(client: TestClient) -> None:
+    body = client.post(
+        CHECK_URL, json={"text": "测试", "options": {"industry": "unknown"}}
+    ).json()
+
+    assert body["code"] == 1002
+
+
+def test_platform_option(client: TestClient) -> None:
+    text = "支付宝直转，私下转账"
+
+    taobao = client.post(
+        CHECK_URL, json={"text": text, "options": {"platform": "taobao"}}
+    ).json()
+
+    assert taobao["data"]["risk_level"] == "high"
+    assert any(
+        hit["type"] == "offsite_taobao" for hit in taobao["data"]["hit_rules"]
+    )
 
 
 def test_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:

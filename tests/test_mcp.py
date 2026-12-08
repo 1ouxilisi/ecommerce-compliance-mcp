@@ -53,6 +53,17 @@ def test_batch_tool_reports_bad_index() -> None:
 def test_list_rules_tool() -> None:
     data = mcp_server.list_compliance_rules()
 
-    assert data["rule_version"] == "v0.1.1"
-    assert data["group_count"] == 5
-    assert data["keyword_count"] == 60
+    assert data["rule_version"] == "v1.6"
+    assert data["group_count"] == 24
+    assert data["keyword_count"] == 371
+    assert data["pattern_count"] == 34
+
+
+def test_check_compliance_industry_scope() -> None:
+    text = "天然翡翠A货吊坠，配鉴定证书，支持复检"
+
+    general = mcp_server.check_compliance(text)
+    jadeite = mcp_server.check_compliance(text, industry="jadeite")
+
+    assert general["risk_level"] == "none"
+    assert jadeite["risk_level"] == "low"

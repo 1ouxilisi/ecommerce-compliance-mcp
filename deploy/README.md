@@ -53,7 +53,7 @@ sudo systemctl status ecommerce-compliance --no-pager
 curl -s http://127.0.0.1:8000/healthz
 ```
 
-看到 `{"status":"ok","rule_version":"v0.1.1",...}` 即本机就绪。
+看到 `{"status":"ok","service_version":"0.4.0","rule_version":"v1.6",...}` 即本机就绪。
 
 ## 5. 配 Caddy 自动 HTTPS
 
