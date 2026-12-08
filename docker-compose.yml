@@ -1,0 +1,10 @@
+services:
+  api:
+    build: .
+    image: ecommerce-compliance-mcp:0.1.1
+    ports:
+      - "8000:8000"
+    environment:
+      MAX_TEXT_LENGTH: "5000"
+      # API_KEY: "change-me"   # 公网部署时务必打开
+    restart: unless-stopped

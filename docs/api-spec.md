@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.1
+# 电商直播话术合规校验服务 · 接口契约 v0.1.1
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -7,7 +7,9 @@
 - 接口路径：`/api/v1/ecommerce/compliance/check`
 - 请求方式：`POST`
 - Content-Type：`application/json`
-- 文本长度上限：5000 字符（超出返回 1001）
+- 文本长度上限：5000 字符（`MAX_TEXT_LENGTH` 可配置，超出返回 1001）
+- 限流：单实例 10 次/分钟/IP（`RATE_LIMIT_PER_MINUTE` 可配置，`0` 关闭）
+- 鉴权：配置 `API_KEY` 后需带请求头 `X-API-Key`，未配置不校验
 
 请求体：
 
@@ -64,7 +66,7 @@
         "legal_basis": "《广告法》第十一条"
       }
     ],
-    "suggestion": "1. 删除「根治皱纹」医疗功效表述；2. 替换「全网最低价」为具体活动价；3. 补充央视合作相关证明文件或删除表述"
+    "suggestion": "1. 删除「根治」等功效承诺，普通商品不得宣称医疗效果；2. 删除「全网最低价」或改为可举证的客观描述；3. 删除「央视推荐」，或补充对应授权、认证证明文件"
   }
 }
 ```
@@ -73,27 +75,31 @@
 
 - `keyword`：命中的规则词（取自 `rules/ecommerce_rules.json` 的 `keywords`），不是扩展后的整句片段。
 - `position`：`[start, end]`，0 起始、左闭右开，按 Unicode 字符计，不是字节。
-- `hit_rules`：按 `position[0]` 升序排列；同一位置多规则命中时按 `risk_level` 高→低。
+- `hit_rules`：按 `position[0]` 升序排列；采用最长匹配，重叠片段只保留最长的一条。
 - `risk_level` 取值：`high` / `medium` / `low` / `none`；取所有命中项的最高级，无命中为 `none`。
 - `is_compliant`：无 `high`、`medium` 命中时为 `true`；仅有 `low` 命中时仍为 `true`，由业务方自行决定是否放行。
-- `hit_count`：命中的规则条数（按关键词去重后计数），为空时 `hit_rules` 返回 `[]`。
-- `suggestion`：`options.return_suggestion=false` 时返回空字符串 `""`。
+- `hit_count`：命中条数，按出现位置计数（同一关键词出现两次计 2）。
+- `suggestion`：按关键词去重生成；`options.return_suggestion=false` 时返回空字符串 `""`。
 
 ## 3. 错误码约定
 
-| code | 说明 |
-|---|---|
-| 0 | 检测成功 |
-| 1001 | 文本为空或超出长度限制 |
-| 1002 | 请求参数格式错误 |
-| 5000 | 服务内部错误 |
+| code | HTTP | 说明 |
+|---|---|---|
+| 0 | 200 | 检测成功 |
+| 1001 | 200 | 文本为空或超出长度限制 |
+| 1002 | 200 | 请求参数格式错误 |
+| 1003 | 429 | 触发限流（响应头带 `Retry-After`） |
+| 1004 | 401 | 未通过 `X-API-Key` 校验（仅启用鉴权时） |
+| 5000 | 500 | 服务内部错误 |
+
+业务错误统一返回 HTTP 200，调用方以 `code` 为准；限流与鉴权为传输层拦截，使用 429 / 401。
 
 错误响应统一结构：
 
 ```json
 {
   "code": 1001,
-  "msg": "text is empty or too long",
+  "msg": "text is empty",
   "data": null
 }
 ```

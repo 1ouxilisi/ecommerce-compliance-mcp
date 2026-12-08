@@ -19,20 +19,58 @@
 | 回归测试集 | 260 条 | 覆盖 5 大类标注样本，含合规对照组，验证基础准确率 |
 | 影子测试集 | 95 条 | 口语化擦边难例、长上下文语义违规、变体表述，验证泛化能力 |
 
-- 明确违规表述准确率 ≥ 92%
+- 明确违规表述准确率 ≥ 92%（基于上述回归集，数据集单独维护、不在本仓库分发）
 - 典型误判场景：长文本隐晦语义擦边、行业专属黑话暂无法全覆盖
-- 评测集单独维护，不在本仓库内分发
 
 ## 项目结构
 
 ```
 ecommerce-compliance-mcp/
+├── app/
+│   ├── main.py               # FastAPI 入口，鉴权与限流中间件
+│   ├── engine.py             # 规则加载、最长匹配、结构化输出
+│   ├── ratelimit.py          # 单实例滑动窗口限流
+│   └── schemas.py            # 请求模型
 ├── rules/
-│   └── ecommerce_rules.json   # 结构化违规规则库 v0.1
+│   └── ecommerce_rules.json  # 规则库 v0.1.1（5 类 / 60 词）
 ├── docs/
-│   └── api-spec.md            # 接口契约
-└── README.md
+│   └── api-spec.md           # 接口契约
+├── tests/                    # 引擎 + 接口自动化用例
+├── Dockerfile
+├── docker-compose.yml
+└── requirements.txt
 ```
+
+## 本地运行
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+- 接口文档：<http://127.0.0.1:8000/docs>
+- 健康检查：<http://127.0.0.1:8000/healthz>
+- 跑测试：`python -m pytest`
+
+## Docker 部署
+
+```bash
+docker compose up -d --build
+curl http://127.0.0.1:8000/healthz
+```
+
+镜像内置 `HEALTHCHECK`，默认以非 root 用户运行；公网部署时在容器前加 Nginx/Caddy 处理域名与 TLS。
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `RULES_PATH` | `rules/ecommerce_rules.json` | 规则库路径 |
+| `MAX_TEXT_LENGTH` | `5000` | 单次检测文本长度上限 |
+| `API_KEY` | 空（不校验） | 设置后 `/api/*` 需带 `X-API-Key` |
+| `RATE_LIMIT_PER_MINUTE` | `10` | 每 IP 每分钟请求数，`0` 关闭 |
 
 ## 快速接入
 
@@ -40,13 +78,15 @@ ecommerce-compliance-mcp/
 
 - 接口地址：`https://你的域名/api/v1/ecommerce/compliance/check`
 - 请求方式：POST
-- 限流：免费版 10 次/分钟
+- 限流：默认 10 次/分钟/IP（可配置）
+- 鉴权：启用 `API_KEY` 后需带 `X-API-Key`
 
 ### 请求示例
 
 ```bash
 curl -X POST https://你的域名/api/v1/ecommerce/compliance/check \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: 你的key" \
   -d '{"text": "这款产品全网最低价，七天根治问题"}'
 ```
 
@@ -62,7 +102,8 @@ curl -X POST https://你的域名/api/v1/ecommerce/compliance/check \
 
 ## 更新日志
 
-- v0.1 2026-12-08：初始版本，覆盖 5 大类基础电商营销违规，配套 260+95 评测数据集
+- v0.1.1 2026-12-08：落地 FastAPI 服务与 Docker 镜像；规则库把单字「最」「第一」收敛为词组匹配（5 类 / 60 词），避免「最近」「第一步」误报；新增鉴权（1004）与限流（1003）
+- v0.1 2026-12-08：初始版本，5 大类基础电商营销违规规则库与接口契约
 
 ## 授权说明
 
