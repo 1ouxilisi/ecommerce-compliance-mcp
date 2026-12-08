@@ -16,6 +16,7 @@ venv/
 dist/
 build/
 *.log
+backups/
 
 # OS / editor
 .DS_Store

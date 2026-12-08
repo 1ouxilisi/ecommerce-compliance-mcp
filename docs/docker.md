@@ -172,6 +172,18 @@ docker compose up -d --build        # 改了代码或规则后重建
 
 规则库已打进镜像；更新 `rules/ecommerce_rules.json` 后必须重新构建镜像，容器内是只读文件系统，不能直接改运行中的规则。
 
+### 7.1 配置备份
+
+```powershell
+# 默认备份 compose、Dockerfile、rules、deploy、docs、.env.example，保留最近 7 份
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\backup.ps1
+
+# 连同真实 .env 一起备份；压缩包未加密，注意存放位置
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\backup.ps1 -IncludeSecrets
+```
+
+备份输出到 `backups/`，该目录已加入 `.gitignore`。恢复时解压覆盖对应文件，重新执行 `docker compose up -d --build` 即可；`.env` 中的密钥不会从 Git 历史恢复。
+
 ## 8. 排错
 
 | 现象 | 处理 |

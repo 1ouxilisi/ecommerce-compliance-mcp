@@ -52,7 +52,9 @@ ecommerce-compliance-mcp/
 ├── scripts/
 │   ├── build_rules.py        # 从规则源生成合并规则库
 │   ├── evaluate.py           # 规则层评测，生成 reports/BENCHMARK.md
-│   └── docker_smoke.py       # 构建 api/mcp 镜像并跑容器验收
+│   ├── docker_smoke.py       # 构建 api/mcp 镜像并跑容器验收
+│   ├── wsl-docker-up.ps1     # WSL Docker 启动并保活，支持 -Prod
+│   └── backup.ps1            # 备份 compose、规则、部署配置与文档
 ├── reports/
 │   └── BENCHMARK.md          # 最新评测结果
 ├── docs/
