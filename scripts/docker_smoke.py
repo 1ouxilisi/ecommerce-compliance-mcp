@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.18.0",
+            "APP_VERSION=0.19.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.18.0", "版本 0.18.0")
+        assert_true(health["service_version"] == "0.19.0", "版本 0.19.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -433,6 +433,25 @@ def main() -> int:
             audit_status["anchor_writes"] == 2 and audit_status["anchor_failures"] == 0,
             "锚点写入计数 2 且无失败",
         )
+        reconcile_req = urllib.request.Request(
+            f"{base}/api/v1/audit/retention/reconcile",
+            method="POST",
+        )
+        reconcile_req.add_header("X-API-Key", API_KEY)
+        with urllib.request.urlopen(reconcile_req, timeout=10) as response:
+            reconcile_body = json.loads(response.read().decode("utf-8"))
+        reconcile_data = reconcile_body.get("data") if isinstance(reconcile_body, dict) else None
+        assert_true(
+            reconcile_body.get("code") == 0
+            and isinstance(reconcile_data, dict)
+            and reconcile_data.get("available") is True
+            and reconcile_data.get("changed") is False
+            and reconcile_data.get("manifest_updated") is False
+            and reconcile_data.get("pruned_segments") == 0
+            and isinstance(reconcile_data.get("before_plan"), dict)
+            and isinstance(reconcile_data.get("after_plan"), dict),
+            "运行时审计保留对账接口可用且默认保留策略关闭时为空操作",
+        )
         metrics_req = urllib.request.Request(f"{base}/metrics")
         metrics_req.add_header("X-API-Key", API_KEY)
         with urllib.request.urlopen(metrics_req, timeout=10) as response:
@@ -505,6 +524,13 @@ def main() -> int:
             and "ecommerce_compliance_audit_startup_retention_pruned_bytes 0" in metrics_text
             and "ecommerce_compliance_audit_startup_retention_manifest_updated 0" in metrics_text,
             "/metrics 暴露审计归档保留策略配置、年龄标记、启动收敛与清理计数",
+        )
+        assert_true(
+            "ecommerce_compliance_audit_manual_retention_checked 1" in metrics_text
+            and "ecommerce_compliance_audit_manual_retention_pruned_segments 0" in metrics_text
+            and "ecommerce_compliance_audit_manual_retention_pruned_bytes 0" in metrics_text
+            and "ecommerce_compliance_audit_manual_retention_manifest_updated 0" in metrics_text,
+            "/metrics 暴露运行时手动保留对账状态、裁剪计数与清单更新标记",
         )
         assert_true(
             'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in metrics_text
@@ -1235,7 +1261,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.18.0", "MCP 版本 0.18.0")
+            assert_true(mcp_ready["service_version"] == "0.19.0", "MCP 版本 0.19.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

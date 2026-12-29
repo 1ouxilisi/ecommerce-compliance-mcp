@@ -485,6 +485,12 @@ class AuditLog:
         self.startup_retention_pruned_bytes = 0
         self.startup_retention_manifest_updated = False
         self.startup_retention_error: str | None = None
+        self.manual_retention_checked = False
+        self.manual_retention_checked_at: str | None = None
+        self.manual_retention_pruned_segments = 0
+        self.manual_retention_pruned_bytes = 0
+        self.manual_retention_manifest_updated = False
+        self.manual_retention_error: str | None = None
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -993,6 +999,8 @@ class AuditLog:
             return False
         if self.startup_retention_error:
             return False
+        if self.manual_retention_error:
+            return False
         if self.path is None:
             return True
         if not self.enabled:
@@ -1048,6 +1056,12 @@ class AuditLog:
             startup_retention_pruned_bytes = self.startup_retention_pruned_bytes
             startup_retention_manifest_updated = self.startup_retention_manifest_updated
             startup_retention_error = self.startup_retention_error
+            manual_retention_checked = self.manual_retention_checked
+            manual_retention_checked_at = self.manual_retention_checked_at
+            manual_retention_pruned_segments = self.manual_retention_pruned_segments
+            manual_retention_pruned_bytes = self.manual_retention_pruned_bytes
+            manual_retention_manifest_updated = self.manual_retention_manifest_updated
+            manual_retention_error = self.manual_retention_error
             retention_pruned_segments = self.retention_pruned_segments
             retention_pruned_bytes = self.retention_pruned_bytes
         retention_archived_bytes: int | None = 0
@@ -1146,6 +1160,12 @@ class AuditLog:
             "startup_retention_pruned_bytes": startup_retention_pruned_bytes,
             "startup_retention_manifest_updated": startup_retention_manifest_updated,
             "startup_retention_error": startup_retention_error,
+            "manual_retention_checked": manual_retention_checked,
+            "manual_retention_checked_at": manual_retention_checked_at,
+            "manual_retention_pruned_segments": manual_retention_pruned_segments,
+            "manual_retention_pruned_bytes": manual_retention_pruned_bytes,
+            "manual_retention_manifest_updated": manual_retention_manifest_updated,
+            "manual_retention_error": manual_retention_error,
             "last_error": last_error,
             "last_error_at": last_error_at,
         }
@@ -1951,6 +1971,133 @@ class AuditLog:
             "over_budget": planned["over_budget"],
             "over_age": planned["over_age"],
         }
+
+    def reconcile_retention(self) -> dict[str, Any]:
+        """按当前配置执行一次运行时保留对账，并返回对账前后的保留计划。
+
+        仅使用当前进程配置的保留策略，不接受候选覆盖参数；对账过程在审计文件锁内
+        串行执行并复用轮转/启动期相同的清单写入与归档段裁剪逻辑。失败时记录
+        ``manual_retention_*`` 状态并抛出 ``AuditRetentionError``（失败关闭）。
+        """
+        current_policy = {
+            "segments": self.retention_segments,
+            "max_bytes": self.retention_max_bytes,
+            "max_age_seconds": self.retention_max_age_seconds,
+            "enabled": self._retention_policy_enabled(),
+        }
+        if self.path is None or self.retention_manifest_path is None or self._lock_path is None:
+            return {
+                "checked_at": utc_now(),
+                "available": False,
+                "reason": "audit path not configured",
+                "current_policy": current_policy,
+                "changed": False,
+                "manifest_updated": False,
+                "pruned_segments": 0,
+                "pruned_bytes": 0,
+                "pruned_segment_names": [],
+                "before_plan": None,
+                "after_plan": None,
+            }
+
+        def _manifest_signature() -> tuple[int, int, int] | None:
+            path = self.retention_manifest_path
+            if path is None:
+                return None
+            try:
+                st = path.stat()
+            except OSError:
+                return None
+            return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+
+        with self._stats_lock:
+            before_segments = self.retention_pruned_segments
+            before_bytes = self.retention_pruned_bytes
+        manifest_before = _manifest_signature()
+
+        def _record_failure(message: str) -> None:
+            manifest_updated = _manifest_signature() != manifest_before
+            with self._stats_lock:
+                pruned_segments = self.retention_pruned_segments - before_segments
+                pruned_bytes = self.retention_pruned_bytes - before_bytes
+                self.manual_retention_checked = True
+                self.manual_retention_checked_at = utc_now()
+                self.manual_retention_pruned_segments = pruned_segments
+                self.manual_retention_pruned_bytes = pruned_bytes
+                self.manual_retention_manifest_updated = manifest_updated
+                self.manual_retention_error = message
+
+        if self.retention_error:
+            message = self.retention_error
+            _record_failure(message)
+            logger.error("audit manual retention reconcile failed: %s", message)
+            raise AuditRetentionError(message)
+        if not self.enabled:
+            message = "audit log not enabled"
+            _record_failure(message)
+            logger.error("audit manual retention reconcile failed: %s", message)
+            raise AuditRetentionError(message)
+
+        try:
+            with self._crypto_lock:
+                with self._lock:
+                    with _interprocess_lock(self._lock_path):
+                        before_plan = self._retention_plan_locked(
+                            retention_segments=self.retention_segments,
+                            retention_max_bytes=self.retention_max_bytes,
+                            retention_max_age_seconds=self.retention_max_age_seconds,
+                        )
+                        if before_plan.get("available") is not True:
+                            raise AuditRetentionError(
+                                str(before_plan.get("reason") or "retention plan unavailable")
+                            )
+                        manifest_updated = self._reconcile_retention_locked()
+                        after_plan = self._retention_plan_locked(
+                            retention_segments=self.retention_segments,
+                            retention_max_bytes=self.retention_max_bytes,
+                            retention_max_age_seconds=self.retention_max_age_seconds,
+                        )
+        except Exception as exc:
+            message = str(exc)
+            _record_failure(message)
+            logger.error("audit manual retention reconcile failed: %s", message)
+            if isinstance(exc, AuditRetentionError):
+                raise
+            raise AuditRetentionError(message) from exc
+
+        checked_at = utc_now()
+        with self._stats_lock:
+            pruned_segments = self.retention_pruned_segments - before_segments
+            pruned_bytes = self.retention_pruned_bytes - before_bytes
+            self.manual_retention_checked = True
+            self.manual_retention_checked_at = checked_at
+            self.manual_retention_pruned_segments = pruned_segments
+            self.manual_retention_pruned_bytes = pruned_bytes
+            self.manual_retention_manifest_updated = manifest_updated
+            self.manual_retention_error = None
+        changed = bool(manifest_updated or pruned_segments > 0 or pruned_bytes > 0)
+        result = {
+            "checked_at": checked_at,
+            "available": True,
+            "reason": "ok",
+            "current_policy": current_policy,
+            "changed": changed,
+            "manifest_updated": manifest_updated,
+            "pruned_segments": pruned_segments,
+            "pruned_bytes": pruned_bytes,
+            "pruned_segment_names": list(before_plan.get("prune_segments") or []),
+            "before_plan": before_plan,
+            "after_plan": after_plan,
+        }
+        logger.info(
+            "audit manual retention reconciled: changed=%s manifest_updated=%s "
+            "pruned_segments=%d pruned_bytes=%d",
+            changed,
+            manifest_updated,
+            pruned_segments,
+            pruned_bytes,
+        )
+        return result
 
     def _ensure_retention_consistent_locked(self) -> None:
         """写入前确认保留清单有效，并在轮转失败遗留未登记归档段时自动收敛。"""

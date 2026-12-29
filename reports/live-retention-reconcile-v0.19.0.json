@@ -1,0 +1,74 @@
+{
+  "version": "0.19.0",
+  "generated_at": "2026-12-29T15:57:33Z",
+  "passed": true,
+  "passed_count": 13,
+  "total_count": 13,
+  "checks": [
+    {
+      "name": "production_stack_v0_19_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.19.0 mcp_image=ecommerce-compliance-mcp:0.19.0-mcp"
+    },
+    {
+      "name": "production_retention_defaults_and_manual_fields",
+      "passed": true,
+      "detail": "manifest_exists=False healthy=True"
+    },
+    {
+      "name": "production_reconcile_disabled_noop_and_metrics",
+      "passed": true,
+      "detail": "http=200 code=0 changed=False seq=7817->7817"
+    },
+    {
+      "name": "temp_creates_archive_segments_without_retention",
+      "passed": true,
+      "detail": "records=42 archives=6 manifest=False"
+    },
+    {
+      "name": "startup_converges_to_two_segments_baseline",
+      "passed": true,
+      "detail": "archives=['audit.jsonl.00000005', 'audit.jsonl.00000006'] policy_segments=2"
+    },
+    {
+      "name": "runtime_reconcile_prunes_residues_and_updates_manifest",
+      "passed": true,
+      "detail": "pruned=3 bytes=10830 archives=['audit.jsonl.00000005', 'audit.jsonl.00000006']"
+    },
+    {
+      "name": "runtime_reconcile_second_call_idempotent",
+      "passed": true,
+      "detail": "changed=False manifest_same=True"
+    },
+    {
+      "name": "runtime_reconcile_upgrades_legacy_manifest_without_pruning",
+      "passed": true,
+      "detail": "changed=True policy_segments=2"
+    },
+    {
+      "name": "runtime_reconcile_corrupt_manifest_fails_closed",
+      "passed": true,
+      "detail": "http=503 code=1010 ready=503 health=degraded"
+    },
+    {
+      "name": "runtime_reconcile_recovers_after_manifest_restore",
+      "passed": true,
+      "detail": "http=200 healthy=True ready=200 error=None"
+    },
+    {
+      "name": "offline_bundle_verify_after_runtime_reconcile",
+      "passed": true,
+      "detail": "rc=0 valid=True policy=2"
+    },
+    {
+      "name": "runtime_reconcile_unconfigured_audit_unavailable",
+      "passed": true,
+      "detail": "http=200 available=False reason=audit path not configured"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=5380c2ec391ef452 health=ok seq=7817->7817"
+    }
+  ]
+}

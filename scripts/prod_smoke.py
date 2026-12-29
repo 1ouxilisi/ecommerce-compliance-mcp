@@ -435,6 +435,69 @@ def main(argv: list[str] | None = None) -> int:
         f"prune={(plan_data or {}).get('prune_segments')}",
     )
 
+    status, _, raw = call(
+        args.api_base,
+        "/api/v1/audit/retention/reconcile",
+        method="POST",
+        headers=auth_headers,
+    )
+    body = _json_body(raw) or {}
+    reconcile_data = body.get("data") if isinstance(body, dict) else None
+    add(
+        "audit_retention_reconcile",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(reconcile_data, dict)
+        and reconcile_data.get("available") is True
+        and reconcile_data.get("reason") == "ok"
+        and reconcile_data.get("changed") is False
+        and reconcile_data.get("manifest_updated") is False
+        and reconcile_data.get("pruned_segments") == 0
+        and reconcile_data.get("pruned_bytes") == 0
+        and isinstance(reconcile_data.get("before_plan"), dict)
+        and isinstance(reconcile_data.get("after_plan"), dict),
+        status,
+        f"available={(reconcile_data or {}).get('available')} "
+        f"changed={(reconcile_data or {}).get('changed')} "
+        f"pruned={(reconcile_data or {}).get('pruned_segments')} "
+        f"reason={(reconcile_data or {}).get('reason')}",
+    )
+
+    status, _, raw = call(args.api_base, "/api/v1/audit/status", headers=auth_headers)
+    body = _json_body(raw) or {}
+    manual_status = body.get("data") if isinstance(body, dict) else None
+    add(
+        "audit_manual_retention_status",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(manual_status, dict)
+        and manual_status.get("manual_retention_checked") is True
+        and manual_status.get("manual_retention_checked_at") is not None
+        and manual_status.get("manual_retention_pruned_segments") == 0
+        and manual_status.get("manual_retention_pruned_bytes") == 0
+        and manual_status.get("manual_retention_manifest_updated") is False
+        and manual_status.get("manual_retention_error") is None
+        and manual_status.get("healthy") is True,
+        status,
+        f"checked={(manual_status or {}).get('manual_retention_checked')} "
+        f"pruned={(manual_status or {}).get('manual_retention_pruned_segments')} "
+        f"manifest_updated={(manual_status or {}).get('manual_retention_manifest_updated')} "
+        f"error={(manual_status or {}).get('manual_retention_error')}",
+    )
+
+    status, _, raw = call(args.api_base, "/metrics", headers=auth_headers)
+    metrics_text = raw.decode("utf-8", errors="replace") if status == 200 else ""
+    add(
+        "metrics_audit_manual_retention",
+        status == 200
+        and "ecommerce_compliance_audit_manual_retention_checked 1" in metrics_text
+        and "ecommerce_compliance_audit_manual_retention_pruned_segments 0" in metrics_text
+        and "ecommerce_compliance_audit_manual_retention_pruned_bytes 0" in metrics_text
+        and "ecommerce_compliance_audit_manual_retention_manifest_updated 0" in metrics_text,
+        status,
+        "checked=1 pruned_segments=0 pruned_bytes=0 manifest_updated=0",
+    )
+
     if not args.skip_mcp:
         mcp_gateway_headers = {"Authorization": f"Bearer {mcp_token}"}
         status, _, raw = call(args.mcp_base, "/healthz", headers=mcp_gateway_headers)

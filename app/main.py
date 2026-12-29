@@ -17,7 +17,14 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from . import __version__
-from .audit import AuditExportStreamError, AuditLog, hash_texts, sanitize_request_id, utc_now
+from .audit import (
+    AuditExportStreamError,
+    AuditLog,
+    AuditRetentionError,
+    hash_texts,
+    sanitize_request_id,
+    utc_now,
+)
 from .auth import ApiKeyStore, AuthStoreError
 from .engine import ComplianceEngine, load_rules
 from .metrics import DURATION_BUCKETS, Metrics
@@ -399,6 +406,10 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "startup_retention_pruned_segments": 0,
         "startup_retention_pruned_bytes": 0,
         "startup_retention_manifest_updated": False,
+        "manual_retention_checked": False,
+        "manual_retention_pruned_segments": 0,
+        "manual_retention_pruned_bytes": 0,
+        "manual_retention_manifest_updated": False,
         "disk_free_bytes": None,
         "disk_low": False,
         "startup_disk_checked": False,
@@ -540,6 +551,18 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_startup_retention_manifest_updated Whether startup reconciliation rewrote or upgraded the retention manifest.",
         "# TYPE ecommerce_compliance_audit_startup_retention_manifest_updated gauge",
         f"ecommerce_compliance_audit_startup_retention_manifest_updated {int(bool(audit_status.get('startup_retention_manifest_updated', False)))}",
+        "# HELP ecommerce_compliance_audit_manual_retention_checked Whether a manual runtime retention reconciliation has run.",
+        "# TYPE ecommerce_compliance_audit_manual_retention_checked gauge",
+        f"ecommerce_compliance_audit_manual_retention_checked {int(bool(audit_status.get('manual_retention_checked', False)))}",
+        "# HELP ecommerce_compliance_audit_manual_retention_pruned_segments Archived segments pruned during the last manual retention reconciliation.",
+        "# TYPE ecommerce_compliance_audit_manual_retention_pruned_segments gauge",
+        f"ecommerce_compliance_audit_manual_retention_pruned_segments {int(audit_status.get('manual_retention_pruned_segments', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_manual_retention_pruned_bytes Archived segment bytes pruned during the last manual retention reconciliation.",
+        "# TYPE ecommerce_compliance_audit_manual_retention_pruned_bytes gauge",
+        f"ecommerce_compliance_audit_manual_retention_pruned_bytes {int(audit_status.get('manual_retention_pruned_bytes', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_manual_retention_manifest_updated Whether the last manual retention reconciliation rewrote the retention manifest.",
+        "# TYPE ecommerce_compliance_audit_manual_retention_manifest_updated gauge",
+        f"ecommerce_compliance_audit_manual_retention_manifest_updated {int(bool(audit_status.get('manual_retention_manifest_updated', False)))}",
         "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
         "# TYPE ecommerce_compliance_audit_records_written_total counter",
         f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",
@@ -851,6 +874,24 @@ async def audit_retention_plan(
         )
     except ValueError as exc:
         return error_response(1002, str(exc))
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": data,
+    }
+
+
+@app.post("/api/v1/audit/retention/reconcile")
+async def audit_retention_reconcile(request: Request) -> Any:
+    """按当前配置执行运行时保留对账；多租户模式下仅 admin 可调用，不写审计记录。"""
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
+    audit: AuditLog = request.app.state.audit
+    try:
+        data = audit.reconcile_retention()
+    except AuditRetentionError as exc:
+        return error_response(1010, str(exc), status_code=503)
     return {
         "code": 0,
         "msg": "success",
