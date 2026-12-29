@@ -1,0 +1,94 @@
+{
+  "version": "0.15.0",
+  "generated_at": "2026-12-29T12:28:52Z",
+  "passed": true,
+  "passed_count": 17,
+  "total_count": 17,
+  "checks": [
+    {
+      "name": "production_stack_v0_15_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.15.0 mcp_image=ecommerce-compliance-mcp:0.15.0-mcp"
+    },
+    {
+      "name": "production_retention_defaults_disabled",
+      "passed": true,
+      "detail": "retention_segments=0 manifest_exists=False pruned=0 healthy=True"
+    },
+    {
+      "name": "production_metrics_retention_defaults",
+      "passed": true,
+      "detail": "retention_segments_gauge=0.0 pruned_total=0.0"
+    },
+    {
+      "name": "production_verify_retention_disabled",
+      "passed": true,
+      "detail": "valid=True retention_reason=disabled"
+    },
+    {
+      "name": "mcp_healthz_readyz_v0_15_0",
+      "passed": true,
+      "detail": "mcp_version=0.15.0 ready=200"
+    },
+    {
+      "name": "temp_container_ready_retention_configured",
+      "passed": true,
+      "detail": "segments=2 manifest_exists=False healthy=True"
+    },
+    {
+      "name": "six_checks_recorded_and_pruned",
+      "passed": true,
+      "detail": "records=6 pruned=3"
+    },
+    {
+      "name": "filesystem_only_active_segments",
+      "passed": true,
+      "detail": "files=['anchor.json', 'audit.jsonl', 'audit.jsonl.00000004', 'audit.jsonl.00000005', 'audit.jsonl.lock', 'audit.jsonl.retention.json']"
+    },
+    {
+      "name": "retention_manifest_signed_fields",
+      "passed": true,
+      "detail": "baseline_seq=4 active=['audit.jsonl.00000004', 'audit.jsonl.00000005'] key_id=ed25519:v015retentionlive"
+    },
+    {
+      "name": "api_verify_retention_baseline",
+      "passed": true,
+      "detail": "first_seq=4 last_seq=6 checked=3"
+    },
+    {
+      "name": "summary_entries_active_segments_only",
+      "passed": true,
+      "detail": "summary_total=3 entries_total=3 seqs=[6, 5, 4]"
+    },
+    {
+      "name": "offline_bundle_verify_retention_baseline",
+      "passed": true,
+      "detail": "rc=0 valid=True first_seq=4 last_seq=6"
+    },
+    {
+      "name": "offline_stream_verify_retention_baseline",
+      "passed": true,
+      "detail": "rc=0 valid=True first_seq=4 last_seq=6"
+    },
+    {
+      "name": "tampered_manifest_fail_closed",
+      "passed": true,
+      "detail": "verify_valid=False post=503 last_error=retention manifest invalid: retention manifest signature invalid ready=503"
+    },
+    {
+      "name": "manifest_restore_auto_recovery_and_prune",
+      "passed": true,
+      "detail": "records=7 pruned=4 baseline=5"
+    },
+    {
+      "name": "startup_rejects_manifest_path_conflict",
+      "passed": true,
+      "detail": "rc=3 tail=ERROR:    Application startup failed. Exiting."
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy",
+      "passed": true,
+      "detail": "sha256=dedad8a2158d539d health=ok"
+    }
+  ]
+}

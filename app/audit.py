@@ -430,12 +430,18 @@ class AuditLog:
         signing_revocation_public_key_path: str | None = None,
         min_free_bytes: int | None = None,
         fsync: bool | None = None,
+        retention_segments: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
         if max_bytes is None:
             max_bytes = _parse_nonnegative_int(os.getenv("AUDIT_MAX_BYTES"))
         self.max_bytes = max(0, int(max_bytes))
+        if retention_segments is None:
+            retention_segments = _parse_nonnegative_int(os.getenv("AUDIT_RETENTION_SEGMENTS"))
+        self.retention_segments = max(0, int(retention_segments))
+        self.retention_pruned_segments = 0
+        self.retention_error: str | None = None
         if min_free_bytes is None:
             raw_min_free = os.getenv("AUDIT_MIN_FREE_BYTES")
             if raw_min_free is None or not raw_min_free.strip():
@@ -460,6 +466,11 @@ class AuditLog:
         )
         self.anchor_history_path: Path | None = (
             Path(raw_anchor_history.strip()).expanduser() if raw_anchor_history.strip() else None
+        )
+        self.retention_manifest_path: Path | None = (
+            self.path.with_name(self.path.name + ".retention.json")
+            if self.path is not None
+            else None
         )
         self.anchor_history_error: str | None = None
         self.fail_closed = (
@@ -735,6 +746,23 @@ class AuditLog:
                         logger.warning("audit anchor history disabled: %s", self.last_error)
                 except OSError:
                     pass
+        if self.retention_manifest_path is not None:
+            try:
+                resolved_manifest = self.retention_manifest_path.resolve()
+                conflicts = False
+                for other in (self.anchor_path, self.anchor_history_path):
+                    if other is not None and other.resolve() == resolved_manifest:
+                        conflicts = True
+                if conflicts:
+                    self.retention_error = (
+                        "audit retention manifest path conflicts with "
+                        "AUDIT_ANCHOR_PATH or AUDIT_ANCHOR_HISTORY_PATH"
+                    )
+                    self._misconfigured = True
+                    self._set_last_error(self.retention_error)
+                    logger.warning("audit retention misconfigured: %s", self.last_error)
+            except OSError:
+                pass
         if self.path is not None:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -957,6 +985,11 @@ class AuditLog:
             startup_disk_checked = self.startup_disk_checked
             startup_disk_free_bytes = self.startup_disk_free_bytes
             startup_disk_low = self.startup_disk_low
+            retention_pruned_segments = self.retention_pruned_segments
+        retention_manifest_exists = bool(
+            self.retention_manifest_path is not None
+            and self.retention_manifest_path.exists()
+        )
         return {
             "enabled": self.enabled,
             "configured": self.path is not None,
@@ -985,6 +1018,12 @@ class AuditLog:
             "min_free_bytes": self.min_free_bytes,
             "fsync_enabled": self.fsync,
             "dir_fsync_enabled": self.dir_fsync_enabled,
+            "retention_segments": self.retention_segments,
+            "retention_enabled": self.retention_segments > 0,
+            "retention_manifest_configured": self.retention_manifest_path is not None,
+            "retention_manifest_exists": retention_manifest_exists,
+            "retention_pruned_segments": retention_pruned_segments,
+            "retention_error": self.retention_error,
             "disk_free_bytes": disk_free_bytes,
             "disk_low": disk_low,
             "records_written": records_written,
@@ -1068,6 +1107,368 @@ class AuditLog:
         ):
             return entry
         return None
+
+    def _evaluate_retention_manifest(
+        self,
+        *,
+        exists: bool,
+        raw: str | None,
+        read_error: str | None,
+    ) -> dict[str, Any]:
+        """校验审计归档保留清单（结构与签名）；返回可并入 verify 报告的摘要。"""
+        info: dict[str, Any] = {
+            "configured": bool(self.retention_segments > 0 or exists),
+            "policy_segments": self.retention_segments,
+            "manifest_exists": exists,
+            "version": None,
+            "algorithm": None,
+            "valid": None,
+            "retained_from_seq": None,
+            "retained_from_prev_hash": None,
+            "active_segments": [],
+            "reason": "disabled",
+        }
+        if self.retention_manifest_path is None:
+            info["valid"] = None if self.retention_segments == 0 else False
+            info["reason"] = "disabled" if self.retention_segments == 0 else "audit path not configured"
+            return info
+        if read_error:
+            info["valid"] = False
+            info["reason"] = "retention manifest read failed"
+            return info
+        if not exists:
+            if self.retention_segments > 0:
+                info["valid"] = True
+                info["reason"] = "not created yet"
+            else:
+                info["valid"] = None
+                info["reason"] = "disabled"
+            return info
+        self.refresh_revocation_list()
+        if self.revocation_list_error:
+            crl_current_revoked = bool(
+                self._loaded_key_id is not None
+                and self.revocation_list_error.endswith(
+                    f"current signing key_id is revoked: {self._loaded_key_id}"
+                )
+            )
+            if not crl_current_revoked:
+                info["valid"] = False
+                info["reason"] = "retention manifest revocation list invalid"
+                return info
+        try:
+            manifest = json.loads(raw or "")
+        except json.JSONDecodeError:
+            info["valid"] = False
+            info["reason"] = "retention manifest invalid JSON"
+            return info
+        if not isinstance(manifest, dict):
+            info["valid"] = False
+            info["reason"] = "retention manifest malformed"
+            return info
+        if manifest.get("version") != 1:
+            info["valid"] = False
+            info["reason"] = "retention manifest unsupported version"
+            return info
+        if manifest.get("algorithm") != self.algorithm:
+            info["valid"] = False
+            info["reason"] = "retention manifest algorithm mismatch"
+            return info
+        retained_from_seq = manifest.get("retained_from_seq")
+        retained_from_prev_hash = manifest.get("retained_from_prev_hash")
+        active_segments = manifest.get("active_segments")
+        if not _is_seq(retained_from_seq) or not _is_hex64(retained_from_prev_hash):
+            info["valid"] = False
+            info["reason"] = "retention manifest baseline malformed"
+            return info
+        if int(retained_from_seq) == 1 and retained_from_prev_hash != GENESIS_HASH:
+            info["valid"] = False
+            info["reason"] = "retention manifest genesis prev_hash mismatch"
+            return info
+        if not isinstance(active_segments, list) or not active_segments:
+            info["valid"] = False
+            info["reason"] = "retention manifest active_segments malformed"
+            return info
+        assert self.path is not None
+        segment_pattern = re.compile(re.escape(f"{self.path.name}.") + r"(\d{8})")
+        parsed_names: list[str] = []
+        previous_index = -1
+        for name in active_segments:
+            if not isinstance(name, str):
+                info["valid"] = False
+                info["reason"] = "retention manifest active_segments malformed"
+                return info
+            match = segment_pattern.fullmatch(name)
+            if match is None:
+                info["valid"] = False
+                info["reason"] = "retention manifest active_segments malformed"
+                return info
+            index = int(match.group(1))
+            if index <= previous_index:
+                info["valid"] = False
+                info["reason"] = "retention manifest active_segments out of order"
+                return info
+            previous_index = index
+            parsed_names.append(name)
+        manifest_sig_alg = manifest.get("signature_algorithm")
+        manifest_key_id = manifest.get("key_id")
+        manifest_public_key = manifest.get("public_key")
+        if self.signing_key is not None or self.trusted_public_keys or manifest_sig_alg is not None:
+            if manifest_sig_alg == "ed25519":
+                if isinstance(manifest_key_id, str) and manifest_key_id in self.revoked_key_ids:
+                    info["valid"] = False
+                    info["reason"] = "retention manifest signing key revoked"
+                    return info
+                verify_key: Ed25519PublicKey | None = None
+                expected_public_b64: str | None = None
+                if self.signing_key is not None and manifest_key_id == self.signing_key_id:
+                    verify_key = self.signing_key.public_key()
+                    expected_public_b64 = self.public_key_b64
+                elif isinstance(manifest_key_id, str) and manifest_key_id in self.trusted_public_keys:
+                    trusted_raw, trusted_b64 = self.trusted_public_keys[manifest_key_id]
+                    verify_key = Ed25519PublicKey.from_public_bytes(trusted_raw)
+                    expected_public_b64 = trusted_b64
+                else:
+                    info["valid"] = False
+                    info["reason"] = (
+                        "retention manifest signing key mismatch"
+                        if self.signing_key is not None
+                        else "retention manifest signing key unavailable"
+                    )
+                    return info
+                if (
+                    isinstance(manifest_public_key, str)
+                    and expected_public_b64 is not None
+                    and manifest_public_key != expected_public_b64
+                ):
+                    info["valid"] = False
+                    info["reason"] = "retention manifest public key mismatch"
+                    return info
+                if not _verify_ed25519_signature(manifest, manifest.get("signature"), verify_key):
+                    info["valid"] = False
+                    info["reason"] = "retention manifest signature invalid"
+                    return info
+            elif self.signing_key is not None:
+                info["valid"] = False
+                info["reason"] = "retention manifest signature algorithm mismatch"
+                return info
+            elif manifest_sig_alg is not None:
+                info["valid"] = False
+                info["reason"] = "retention manifest signing key unavailable"
+                return info
+            elif self.hmac_key:
+                signature = manifest.get("signature")
+                if not _is_hex64(signature):
+                    info["valid"] = False
+                    info["reason"] = "retention manifest signature missing"
+                    return info
+                expected_signature = _compute_anchor_signature(manifest, self.hmac_key)
+                if not hmac.compare_digest(expected_signature, str(signature)):
+                    info["valid"] = False
+                    info["reason"] = "retention manifest signature invalid"
+                    return info
+        elif self.hmac_key:
+            signature = manifest.get("signature")
+            if not _is_hex64(signature):
+                info["valid"] = False
+                info["reason"] = "retention manifest signature missing"
+                return info
+            expected_signature = _compute_anchor_signature(manifest, self.hmac_key)
+            if not hmac.compare_digest(expected_signature, str(signature)):
+                info["valid"] = False
+                info["reason"] = "retention manifest signature invalid"
+                return info
+        info["valid"] = True
+        info["version"] = 1
+        info["algorithm"] = self.algorithm
+        info["retained_from_seq"] = int(retained_from_seq)
+        info["retained_from_prev_hash"] = str(retained_from_prev_hash)
+        info["active_segments"] = parsed_names
+        info["reason"] = "ok"
+        return info
+
+    def _load_retention_manifest_info_locked(self) -> dict[str, Any]:
+        assert self.retention_manifest_path is not None
+        manifest_path = self.retention_manifest_path
+        if not manifest_path.exists():
+            return self._evaluate_retention_manifest(exists=False, raw=None, read_error=None)
+        try:
+            raw = manifest_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return self._evaluate_retention_manifest(exists=True, raw=None, read_error="read failed")
+        return self._evaluate_retention_manifest(exists=True, raw=raw, read_error=None)
+
+    def _first_chained_entry(self, path: Path) -> dict[str, Any]:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    entry = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if not {"seq", "prev_hash", "entry_hash"}.intersection(entry.keys()):
+                    continue
+                if (
+                    not _is_seq(entry.get("seq"))
+                    or not _is_hex64(entry.get("prev_hash"))
+                    or not _is_hex64(entry.get("entry_hash"))
+                ):
+                    raise ValueError(
+                        f"retention baseline segment has malformed first chained entry: {path.name}"
+                    )
+                return entry
+        raise ValueError(f"retention baseline segment has no chained entry: {path.name}")
+
+    def _write_retention_manifest_locked(self, manifest: dict[str, Any]) -> None:
+        assert self.retention_manifest_path is not None
+        document = dict(manifest)
+        if self.signing_key is not None:
+            document["signature_algorithm"] = "ed25519"
+            document["key_id"] = self.signing_key_id
+            document["public_key"] = self.public_key_b64
+            document["signature"] = _compute_ed25519_signature(document, self.signing_key)
+        elif self.signing_requested:
+            raise ValueError(self.signing_error or "audit signing key unavailable")
+        elif self.hmac_key:
+            document["signature"] = _compute_anchor_signature(document, self.hmac_key)
+        manifest_path = self.retention_manifest_path
+        tmp_path = manifest_path.with_name(
+            f".{manifest_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        manifest_dir_sync_error: OSError | None = None
+        try:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(
+                    json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n"
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, manifest_path)
+            try:
+                _fsync_directory(manifest_path.parent)
+            except OSError as exc:
+                manifest_dir_sync_error = OSError(
+                    f"audit retention manifest directory fsync failed: {exc}"
+                )
+        except OSError as exc:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise OSError(f"audit retention manifest write failed: {exc}") from exc
+        if manifest_dir_sync_error is not None:
+            raise manifest_dir_sync_error
+
+    def _reconcile_retention_locked(self) -> None:
+        """在轮转或发现清单与归档段不一致时更新保留清单并清理旧归档段。"""
+        if self.path is None or self.retention_manifest_path is None:
+            return
+        manifest_exists = self.retention_manifest_path.exists()
+        if not manifest_exists and self.retention_segments == 0:
+            return
+        existing_names: list[str] = []
+        if manifest_exists:
+            info = self._load_retention_manifest_info_locked()
+            if info.get("valid") is not True:
+                raise ValueError(
+                    f"retention manifest invalid: {info.get('reason') or 'unknown error'}"
+                )
+            existing_names = list(info.get("active_segments") or [])
+            for name in existing_names:
+                if not self.path.with_name(name).exists():
+                    raise OSError(f"retention manifest active segment missing: {name}")
+        segment_paths = self._segment_paths()
+        if not segment_paths:
+            if manifest_exists and existing_names:
+                raise OSError("retention manifest active segments are missing on disk")
+            return
+        if not manifest_exists and self.retention_segments == 0:
+            return
+        active_paths = list(segment_paths)
+        if self.retention_segments > 0 and len(active_paths) > self.retention_segments:
+            prune_paths = active_paths[: -self.retention_segments]
+            keep_paths = active_paths[-self.retention_segments :]
+        else:
+            prune_paths = []
+            keep_paths = active_paths
+        if not keep_paths:
+            return
+        first_entry = self._first_chained_entry(keep_paths[0])
+        manifest = {
+            "version": 1,
+            "algorithm": self.algorithm,
+            "retained_from_seq": int(first_entry["seq"]),
+            "retained_from_prev_hash": str(first_entry["prev_hash"]),
+            "active_segments": [path.name for path in keep_paths],
+            "updated_at": utc_now(),
+        }
+        self._write_retention_manifest_locked(manifest)
+        removed = 0
+        for path in prune_paths:
+            try:
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise OSError(f"audit retention prune failed: {exc}") from exc
+        if self.fsync:
+            try:
+                _fsync_directory(self.path.parent)
+            except OSError as exc:
+                raise OSError(f"audit retention prune directory fsync failed: {exc}") from exc
+        if removed:
+            with self._stats_lock:
+                self.retention_pruned_segments += removed
+
+    def _ensure_retention_consistent_locked(self) -> None:
+        """写入前确认保留清单有效，并在轮转失败遗留未登记归档段时自动收敛。"""
+        if self.path is None or self.retention_manifest_path is None:
+            return
+        manifest_path = self.retention_manifest_path
+        if manifest_path.exists():
+            info = self._load_retention_manifest_info_locked()
+            if info.get("valid") is not True:
+                raise ValueError(
+                    f"retention manifest invalid: {info.get('reason') or 'unknown error'}"
+                )
+            active_names = set(info.get("active_segments") or [])
+            filesystem_names = {path.name for path in self._segment_paths()}
+            missing = active_names - filesystem_names
+            if missing:
+                raise OSError(
+                    f"retention manifest active segment missing: {sorted(missing)[0]}"
+                )
+            if active_names != filesystem_names:
+                self._reconcile_retention_locked()
+        elif self.retention_segments > 0 and self._segment_paths():
+            self._reconcile_retention_locked()
+
+    def _apply_retention_after_rotation_locked(self) -> None:
+        if self.retention_manifest_path is None:
+            return
+        self._reconcile_retention_locked()
+
+    def _read_segment_paths_locked(self) -> list[Path]:
+        """摘要/明细读取只遍历有效保留清单登记的归档段，避免读到待清理残留段。"""
+        if self.path is None or self.retention_manifest_path is None:
+            return self._segment_paths()
+        if not self.retention_manifest_path.exists():
+            return self._segment_paths()
+        info = self._load_retention_manifest_info_locked()
+        if info.get("valid") is True:
+            paths: list[Path] = []
+            for name in info.get("active_segments") or []:
+                segment = self.path.with_name(str(name))
+                if segment.exists():
+                    paths.append(segment)
+            return paths
+        return self._segment_paths()
 
     def _append_anchor_history(self, anchor: dict[str, Any]) -> tuple[bool, str | None]:
         """将本次锚点快照追加到历史链；失败返回错误文本，由调用方按锚点失败处理。"""
@@ -1221,6 +1622,9 @@ class AuditLog:
         if self.anchor_history_error:
             self._note_failure(self.anchor_history_error, kind="write")
             return False
+        if self.retention_error:
+            self._note_failure(self.retention_error, kind="write")
+            return False
         if not self.enabled or self._lock_path is None:
             message = self.last_error or "audit log not initialized"
             self._note_failure(message, kind="write")
@@ -1229,6 +1633,7 @@ class AuditLog:
             payload = dict(entry)
             with self._lock:
                 with _interprocess_lock(self._lock_path):
+                    self._ensure_retention_consistent_locked()
                     next_seq = 1
                     prev_hash = GENESIS_HASH
                     last_entry = self._last_chain_entry()
@@ -1275,6 +1680,7 @@ class AuditLog:
                                     raise OSError(
                                         f"audit directory fsync failed: {exc}"
                                     ) from exc
+                            self._apply_retention_after_rotation_locked()
                     previous_size = 0
                     if self.fsync:
                         previous_size = self.path.stat().st_size if self.path.exists() else 0
@@ -1664,6 +2070,18 @@ class AuditLog:
                 "head_hash": None,
                 "reason": "disabled" if self.anchor_history_path is None else "not checked",
             },
+            "retention": {
+                "configured": bool(self.retention_segments > 0),
+                "policy_segments": self.retention_segments,
+                "manifest_exists": False,
+                "version": None,
+                "algorithm": None,
+                "valid": None if self.retention_segments == 0 else True,
+                "retained_from_seq": None,
+                "retained_from_prev_hash": None,
+                "active_segments": [],
+                "reason": "disabled" if self.retention_segments == 0 else "not checked",
+            },
             "errors": [],
         }
         if not self.enabled or self.path is None or self._lock_path is None:
@@ -1674,6 +2092,9 @@ class AuditLog:
                 anchor_history_exists=False,
                 anchor_history_raw=None,
                 anchor_history_read_error=None,
+                retention_manifest_exists=False,
+                retention_manifest_raw=None,
+                retention_manifest_read_error=None,
             ) if collect_anchor_evidence else None
 
         errors: list[dict[str, Any]] = []
@@ -1687,6 +2108,12 @@ class AuditLog:
         anchor_history_exists = False
         anchor_history_raw: str | None = None
         anchor_history_read_error: str | None = None
+        retention_manifest_exists = False
+        retention_manifest_raw: str | None = None
+        retention_manifest_read_error: str | None = None
+        retention_info = result["retention"]
+        origin_seq = 1
+        origin_prev_hash = GENESIS_HASH
 
         def add_error(segment: str, line_no: int, reason: str) -> None:
             nonlocal invalid_entries
@@ -1697,7 +2124,45 @@ class AuditLog:
         try:
             with self._lock:
                 with _interprocess_lock(self._lock_path):
-                    file_paths = [p for p in (*self._segment_paths(), self.path) if p.exists()]
+                    if self.retention_manifest_path is not None:
+                        try:
+                            retention_manifest_exists = self.retention_manifest_path.exists()
+                            if retention_manifest_exists:
+                                retention_manifest_raw = self.retention_manifest_path.read_text(
+                                    encoding="utf-8", errors="replace"
+                                )
+                        except OSError:
+                            retention_manifest_read_error = "read failed"
+                        retention_info = self._evaluate_retention_manifest(
+                            exists=retention_manifest_exists,
+                            raw=retention_manifest_raw,
+                            read_error=retention_manifest_read_error,
+                        )
+                    else:
+                        retention_info = self._evaluate_retention_manifest(
+                            exists=False, raw=None, read_error=None
+                        )
+                    result["retention"] = retention_info
+                    if retention_info.get("valid") is False:
+                        add_error(
+                            self.path.name,
+                            0,
+                            f"retention manifest invalid: {retention_info.get('reason') or 'unknown error'}",
+                        )
+                    if retention_manifest_exists and retention_info.get("valid") is True:
+                        origin_seq = int(retention_info["retained_from_seq"])
+                        origin_prev_hash = str(retention_info["retained_from_prev_hash"])
+                        file_paths = []
+                        for name in retention_info.get("active_segments") or []:
+                            segment_path = self.path.with_name(str(name))
+                            if segment_path.exists():
+                                file_paths.append(segment_path)
+                            else:
+                                add_error(str(name), 0, "retention active segment missing")
+                        if self.path.exists():
+                            file_paths.append(self.path)
+                    else:
+                        file_paths = [p for p in (*self._segment_paths(), self.path) if p.exists()]
                     result["segment_count"] = len(file_paths)
                     for path in file_paths:
                         segment_name = path.name
@@ -1768,10 +2233,20 @@ class AuditLog:
                                     add_error(segment_name, line_no, "entry_hash mismatch")
 
                                 if expected_seq is None:
-                                    if seq != 1:
-                                        add_error(segment_name, line_no, "chain does not start at seq 1")
-                                    if prev_hash != GENESIS_HASH:
-                                        add_error(segment_name, line_no, "genesis prev_hash mismatch")
+                                    if seq != origin_seq:
+                                        if origin_seq == 1:
+                                            add_error(segment_name, line_no, "chain does not start at seq 1")
+                                        else:
+                                            add_error(
+                                                segment_name,
+                                                line_no,
+                                                f"chain does not start at retained seq {origin_seq}",
+                                            )
+                                    if prev_hash != origin_prev_hash:
+                                        if origin_seq == 1:
+                                            add_error(segment_name, line_no, "genesis prev_hash mismatch")
+                                        else:
+                                            add_error(segment_name, line_no, "retention baseline prev_hash mismatch")
                                 else:
                                     if seq != expected_seq:
                                         add_error(
@@ -1839,6 +2314,7 @@ class AuditLog:
             invalid_entries == 0
             and anchor_info["valid"] is not False
             and anchor_history_info["valid"] is not False
+            and retention_info.get("valid") is not False
         )
         anchor_evidence = (
             self._build_anchor_evidence(
@@ -1848,6 +2324,9 @@ class AuditLog:
                 anchor_history_exists=anchor_history_exists,
                 anchor_history_raw=anchor_history_raw,
                 anchor_history_read_error=anchor_history_read_error,
+                retention_manifest_exists=retention_manifest_exists,
+                retention_manifest_raw=retention_manifest_raw,
+                retention_manifest_read_error=retention_manifest_read_error,
             )
             if collect_anchor_evidence
             else None
@@ -1863,6 +2342,9 @@ class AuditLog:
         anchor_history_exists: bool,
         anchor_history_raw: str | None,
         anchor_history_read_error: str | None,
+        retention_manifest_exists: bool = False,
+        retention_manifest_raw: str | None = None,
+        retention_manifest_read_error: str | None = None,
     ) -> dict[str, Any]:
         """构造离线证据包中的锚点/锚点历史原始证据（只含公开信息，不含密钥）。"""
         parsed_anchor: dict[str, Any] | None = None
@@ -1892,6 +2374,18 @@ class AuditLog:
                 rows.append(row)
             if history_parse_error is None:
                 parsed_history = rows
+        parsed_retention_manifest: dict[str, Any] | None = None
+        retention_parse_error: str | None = None
+        if retention_manifest_exists and retention_manifest_raw is not None:
+            try:
+                loaded_retention = json.loads(retention_manifest_raw)
+            except json.JSONDecodeError:
+                retention_parse_error = "retention manifest invalid JSON"
+            else:
+                if isinstance(loaded_retention, dict):
+                    parsed_retention_manifest = loaded_retention
+                else:
+                    retention_parse_error = "retention manifest malformed"
         return {
             "anchor_configured": self.anchor_path is not None,
             "anchor_exists": anchor_exists,
@@ -1902,6 +2396,13 @@ class AuditLog:
             "history": parsed_history,
             "history_parse_error": history_parse_error,
             "history_read_error": anchor_history_read_error is not None,
+            "retention_manifest_configured": bool(
+                self.retention_segments > 0 or retention_manifest_exists
+            ),
+            "retention_manifest_exists": retention_manifest_exists,
+            "retention_manifest": parsed_retention_manifest,
+            "retention_manifest_parse_error": retention_parse_error,
+            "retention_manifest_read_error": retention_manifest_read_error is not None,
         }
 
     def verify(self) -> dict[str, Any]:
@@ -1936,6 +2437,9 @@ class AuditLog:
             reasons.append(
                 f"anchor_history: {anchor_history.get('reason') or 'invalid'}"
             )
+        retention = report.get("retention") or {}
+        if isinstance(retention, dict) and retention.get("valid") is False:
+            reasons.append(f"retention: {retention.get('reason') or 'invalid'}")
         if not valid and not reasons:
             reasons.append("audit verification reported invalid")
         detail = "; ".join(reasons)
@@ -2031,6 +2535,7 @@ class AuditLog:
             "segments": report["segments"],
             "anchor": report["anchor"],
             "anchor_history": report["anchor_history"],
+            "retention": report.get("retention"),
         }
         if self.signing_key is not None:
             manifest["signature_algorithm"] = "ed25519"
@@ -2149,6 +2654,7 @@ class AuditLog:
             "segment_count": report["segment_count"],
             "anchor": report["anchor"],
             "anchor_history": report["anchor_history"],
+            "retention": report.get("retention"),
         }
         if self.signing_key is not None:
             checkpoint["signature_algorithm"] = "ed25519"
@@ -2201,7 +2707,7 @@ class AuditLog:
             with self._lock:
                 with _interprocess_lock(self._lock_path):
                     lines: deque[str] = deque(maxlen=max_entries)
-                    for path in (*self._segment_paths(), self.path):
+                    for path in (*self._read_segment_paths_locked(), self.path):
                         if not path.exists():
                             continue
                         with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -2292,7 +2798,7 @@ class AuditLog:
         try:
             with self._lock:
                 with _interprocess_lock(self._lock_path):
-                    for path in (*self._segment_paths(), self.path):
+                    for path in (*self._read_segment_paths_locked(), self.path):
                         if not path.exists():
                             continue
                         with path.open("r", encoding="utf-8", errors="replace") as handle:

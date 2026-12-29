@@ -126,6 +126,8 @@ def production_config_errors(state: Any, *, cors_origins: list[str]) -> list[str
             errors.append("AUDIT_VERIFY_ON_START must be 1")
         if not bool(getattr(audit, "fsync", True)):
             errors.append("AUDIT_FSYNC must be 1")
+        if getattr(audit, "retention_error", None):
+            errors.append(f"audit retention error: {audit.retention_error}")
         if getattr(audit, "last_error", None):
             errors.append(f"audit runtime error: {audit.last_error}")
 

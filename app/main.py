@@ -146,6 +146,7 @@ async def lifespan(app: FastAPI):
         "audit_enabled=%s "
         "audit_fail_closed=%s audit_verify_on_start=%s audit_min_free_bytes=%d "
         "audit_fsync=%s audit_dir_fsync=%s "
+        "audit_retention_segments=%d audit_retention_manifest=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
         __version__,
@@ -164,6 +165,11 @@ async def lifespan(app: FastAPI):
         app.state.audit.min_free_bytes,
         app.state.audit.fsync,
         app.state.audit.dir_fsync_enabled,
+        app.state.audit.retention_segments,
+        bool(
+            app.state.audit.retention_manifest_path is not None
+            and app.state.audit.retention_manifest_path.exists()
+        ),
         app.state.docs_enabled,
         app.state.max_request_bytes,
         len(getattr(app.state, "cors_origins", [])),
@@ -377,6 +383,8 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "min_free_bytes": 0,
         "fsync_enabled": False,
         "dir_fsync_enabled": False,
+        "retention_segments": 0,
+        "retention_pruned_segments": 0,
         "disk_free_bytes": None,
         "disk_low": False,
         "startup_disk_checked": False,
@@ -482,6 +490,12 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_dir_fsync_enabled Whether audit directory entries are fsynced after append, rotation and anchor replace.",
         "# TYPE ecommerce_compliance_audit_dir_fsync_enabled gauge",
         f"ecommerce_compliance_audit_dir_fsync_enabled {int(bool(audit_status.get('dir_fsync_enabled', False)))}",
+        "# HELP ecommerce_compliance_audit_retention_segments Configured maximum archived audit segments to retain (0 disables pruning).",
+        "# TYPE ecommerce_compliance_audit_retention_segments gauge",
+        f"ecommerce_compliance_audit_retention_segments {int(audit_status.get('retention_segments', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_retention_pruned_segments_total Archived audit segments pruned by this process.",
+        "# TYPE ecommerce_compliance_audit_retention_pruned_segments_total counter",
+        f"ecommerce_compliance_audit_retention_pruned_segments_total {int(audit_status.get('retention_pruned_segments', 0) or 0)}",
         "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
         "# TYPE ecommerce_compliance_audit_records_written_total counter",
         f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",

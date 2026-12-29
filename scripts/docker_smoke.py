@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.14.0",
+            "APP_VERSION=0.15.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.14.0", "版本 0.14.0")
+        assert_true(health["service_version"] == "0.15.0", "版本 0.15.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -389,6 +389,15 @@ def main() -> int:
             "POSIX 容器内审计父目录 fsync 默认启用并暴露状态",
         )
         assert_true(
+            audit_status["retention_segments"] == 0
+            and audit_status["retention_enabled"] is False
+            and audit_status["retention_manifest_configured"] is True
+            and audit_status["retention_manifest_exists"] is False
+            and audit_status["retention_pruned_segments"] == 0
+            and audit_status["retention_error"] is None,
+            "未启用保留策略时状态默认关闭且不生成保留清单",
+        )
+        assert_true(
             audit_status["records_written"] == 2 and audit_status["write_failures"] == 0,
             "审计写入计数 2 且无失败",
         )
@@ -455,6 +464,11 @@ def main() -> int:
             "/metrics 暴露审计父目录 fsync 开关",
         )
         assert_true(
+            "ecommerce_compliance_audit_retention_segments 0" in metrics_text
+            and "ecommerce_compliance_audit_retention_pruned_segments_total 0" in metrics_text,
+            "/metrics 暴露审计归档保留策略配置与清理计数",
+        )
+        assert_true(
             'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in metrics_text
             and "ecommerce_compliance_rate_limit_healthy 1" in metrics_text,
             "/metrics 暴露 SQLite 限流后端与健康状态",
@@ -485,6 +499,15 @@ def main() -> int:
         assert_true(body["data"]["valid"] is True, "审计哈希链完整")
         assert_true(body["data"]["chained_entries"] == 2, "校验 2 条哈希链记录")
         assert_true(body["data"]["segment_count"] == 2, "AUDIT_MAX_BYTES=400 触发 2 段轮转")
+        retention_report = body["data"].get("retention") or {}
+        assert_true(
+            retention_report.get("configured") is False
+            and retention_report.get("policy_segments") == 0
+            and retention_report.get("manifest_exists") is False
+            and retention_report.get("valid") is None
+            and retention_report.get("reason") == "disabled",
+            "审计校验报告标明保留策略默认关闭",
+        )
         anchor = body["data"]["anchor"]
         assert_true(anchor["configured"] is True and anchor["exists"] is True, "链头锚点已生成")
         assert_true(anchor["valid"] is True and anchor["seq"] == 2, "链头锚点 seq 与链尾一致")
@@ -1174,7 +1197,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.14.0", "MCP 版本 0.14.0")
+            assert_true(mcp_ready["service_version"] == "0.15.0", "MCP 版本 0.15.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

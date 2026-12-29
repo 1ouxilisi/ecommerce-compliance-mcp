@@ -498,6 +498,68 @@ def _verify_anchor_evidence(
             add_error(
                 f"manifest anchor_history head_hash mismatch: offline={history_head!r}, manifest={manifest_history.get('head_hash')!r}"
             )
+    manifest_retention = manifest.get("retention")
+    retention_evidence_exists = evidence.get("retention_manifest_exists") is True
+    retention_evidence = evidence.get("retention_manifest")
+    if isinstance(manifest_retention, dict) and manifest_retention.get("manifest_exists") is True:
+        if evidence.get("retention_manifest_read_error") is True:
+            add_error("retention manifest evidence read failed")
+        elif not retention_evidence_exists or not isinstance(retention_evidence, dict):
+            add_error("retention manifest evidence missing")
+        else:
+            for key in (
+                "version",
+                "algorithm",
+                "retained_from_seq",
+                "retained_from_prev_hash",
+                "active_segments",
+            ):
+                if manifest_retention.get(key) != retention_evidence.get(key):
+                    add_error(
+                        f"manifest retention mismatch with retention_manifest evidence: {key}"
+                    )
+            retention_sig_alg = retention_evidence.get("signature_algorithm")
+            if retention_sig_alg == "ed25519":
+                retention_key_id = retention_evidence.get("key_id")
+                if (
+                    isinstance(retention_key_id, str)
+                    and retention_key_id in revoked_ids
+                ):
+                    add_error("retention manifest signing key revoked")
+                else:
+                    retention_public = retention_evidence.get("public_key")
+                    matched_key: Any | None = None
+                    for key_obj, key_b64 in trusted_keys:
+                        if retention_public == key_b64:
+                            matched_key = key_obj
+                            break
+                    if matched_key is None:
+                        add_error(
+                            "retention manifest signing key unavailable"
+                            if not trusted_keys
+                            else "retention manifest signing key mismatch"
+                        )
+                    elif not _verify_ed25519_manifest(
+                        retention_evidence,
+                        retention_evidence.get("signature"),
+                        matched_key,
+                    ):
+                        add_error("retention manifest signature invalid")
+            elif signature_algorithm == "ed25519":
+                add_error("retention manifest signature algorithm mismatch")
+            elif signature_algorithm == "hmac-sha256":
+                retention_sig = retention_evidence.get("signature")
+                if not _is_hex64(retention_sig):
+                    add_error("retention manifest signature missing")
+                elif not hmac.compare_digest(
+                    _compute_anchor_hmac_signature(retention_evidence, hmac_key),
+                    str(retention_sig),
+                ):
+                    add_error("retention manifest signature invalid")
+            elif retention_sig_alg is not None:
+                add_error("retention manifest signing key unavailable")
+    elif retention_evidence_exists or retention_evidence is not None:
+        add_error("retention manifest evidence present but manifest retention reports none")
     return check
 
 
@@ -720,6 +782,48 @@ def _verify_checkpoint(
     return check
 
 
+def _retention_origin_from_manifest(
+    manifest: dict[str, Any], add_error: Any
+) -> tuple[int, str]:
+    """从 manifest.retention 提取离线链起点：保留清单存在时必须从基线 seq/prev_hash 开始。"""
+    retention = manifest.get("retention")
+    if retention is None:
+        return 1, GENESIS_HASH
+    if not isinstance(retention, dict):
+        add_error("manifest retention malformed")
+        return 1, GENESIS_HASH
+    if retention.get("valid") is False:
+        add_error(f"manifest retention reports invalid: {retention.get('reason')}")
+        return 1, GENESIS_HASH
+    if retention.get("manifest_exists") is not True:
+        return 1, GENESIS_HASH
+    retained_seq = retention.get("retained_from_seq")
+    retained_prev = retention.get("retained_from_prev_hash")
+    active_segments = retention.get("active_segments")
+    if not _is_seq(retained_seq) or not _is_hex64(retained_prev):
+        add_error("manifest retention baseline malformed")
+        return 1, GENESIS_HASH
+    if int(retained_seq) == 1 and retained_prev != GENESIS_HASH:
+        add_error("manifest retention genesis prev_hash mismatch")
+        return 1, GENESIS_HASH
+    if (
+        not isinstance(active_segments, list)
+        or not active_segments
+        or not all(isinstance(name, str) and name for name in active_segments)
+        or len(set(active_segments)) != len(active_segments)
+    ):
+        add_error("manifest retention active_segments malformed")
+        return 1, GENESIS_HASH
+    segments = manifest.get("segments")
+    if isinstance(segments, list):
+        names = [seg.get("name") if isinstance(seg, dict) else None for seg in segments]
+        if len(names) < len(active_segments) or names[: len(active_segments)] != active_segments:
+            add_error("manifest retention active_segments mismatch with segments")
+        if len(segments) not in (len(active_segments), len(active_segments) + 1):
+            add_error("manifest segment_count incompatible with retention active_segments")
+    return int(retained_seq), str(retained_prev)
+
+
 def verify_bundle(
     bundle: Any,
     hmac_key: str = "",
@@ -935,6 +1039,8 @@ def verify_bundle(
         else:
             result["manifest_signature"] = "unsigned"
 
+    result["retention"] = manifest.get("retention")
+    origin_seq, origin_prev_hash = _retention_origin_from_manifest(manifest, add_error)
     expected_seq: int | None = None
     expected_prev_hash: str | None = None
     invalid_entries = 0
@@ -980,12 +1086,18 @@ def verify_bundle(
             add_error(f"entry {index}: entry_hash mismatch")
 
         if expected_seq is None:
-            if seq != 1:
+            if seq != origin_seq:
                 invalid_entries += 1
-                add_error(f"entry {index}: chain does not start at seq 1")
-            if prev_hash != GENESIS_HASH:
+                if origin_seq == 1:
+                    add_error(f"entry {index}: chain does not start at seq 1")
+                else:
+                    add_error(f"entry {index}: chain does not start at retained seq {origin_seq}")
+            if prev_hash != origin_prev_hash:
                 invalid_entries += 1
-                add_error(f"entry {index}: genesis prev_hash mismatch")
+                if origin_seq == 1:
+                    add_error(f"entry {index}: genesis prev_hash mismatch")
+                else:
+                    add_error(f"entry {index}: retention baseline prev_hash mismatch")
         else:
             if seq != expected_seq:
                 invalid_entries += 1
@@ -1192,6 +1304,8 @@ def verify_bundle_stream(
     invalid_entries = 0
     expected_seq: int | None = None
     expected_prev_hash: str | None = None
+    first_chain_seq: int | None = None
+    first_chain_prev_hash: str | None = None
     matched_entry: dict[str, Any] | None = None
     algorithm: str | None = None
     signature_algorithm = "none"
@@ -1296,12 +1410,8 @@ def verify_bundle_stream(
                     invalid_entries += 1
                     add_error(f"entry {entries_seen}: entry_hash mismatch")
                 if expected_seq is None:
-                    if seq != 1:
-                        invalid_entries += 1
-                        add_error(f"entry {entries_seen}: chain does not start at seq 1")
-                    if prev_hash != GENESIS_HASH:
-                        invalid_entries += 1
-                        add_error(f"entry {entries_seen}: genesis prev_hash mismatch")
+                    first_chain_seq = int(seq)
+                    first_chain_prev_hash = prev_hash
                 else:
                     if seq != expected_seq:
                         invalid_entries += 1
@@ -1429,6 +1539,25 @@ def verify_bundle_stream(
                     else:
                         result["manifest_signature"] = "unsigned"
 
+                result["retention"] = manifest.get("retention")
+                origin_seq, origin_prev_hash = _retention_origin_from_manifest(
+                    manifest, add_error
+                )
+                if first_chain_seq is not None:
+                    if first_chain_seq != origin_seq:
+                        invalid_entries += 1
+                        if origin_seq == 1:
+                            add_error("entry 1: chain does not start at seq 1")
+                        else:
+                            add_error(
+                                f"entry 1: chain does not start at retained seq {origin_seq}"
+                            )
+                    if first_chain_prev_hash != origin_prev_hash:
+                        invalid_entries += 1
+                        if origin_seq == 1:
+                            add_error("entry 1: genesis prev_hash mismatch")
+                        else:
+                            add_error("entry 1: retention baseline prev_hash mismatch")
                 result["invalid_entries"] = invalid_entries
                 manifest_invalid = manifest.get("invalid_entries")
                 if manifest_invalid != 0:

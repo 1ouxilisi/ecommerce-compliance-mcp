@@ -287,6 +287,14 @@ def main(argv: list[str] | None = None) -> int:
         status,
         f"audit_dir_fsync_enabled={'1' if b'ecommerce_compliance_audit_dir_fsync_enabled 1' in raw else 'missing'}",
     )
+    add(
+        "metrics_audit_retention",
+        status == 200
+        and b"ecommerce_compliance_audit_retention_segments 0" in raw
+        and b"ecommerce_compliance_audit_retention_pruned_segments_total 0" in raw,
+        status,
+        "audit_retention_segments=0 pruned_total=0",
+    )
 
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
     body = _json_body(raw) or {}
@@ -355,6 +363,22 @@ def main(argv: list[str] | None = None) -> int:
         and audit_status.get("dir_fsync_enabled") is True,
         status,
         f"dir_fsync_enabled={(audit_status or {}).get('dir_fsync_enabled')}",
+    )
+    add(
+        "audit_retention_guard",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(audit_status, dict)
+        and audit_status.get("retention_segments") == 0
+        and audit_status.get("retention_enabled") is False
+        and audit_status.get("retention_manifest_configured") is True
+        and audit_status.get("retention_manifest_exists") is False
+        and audit_status.get("retention_pruned_segments") == 0
+        and audit_status.get("retention_error") is None,
+        status,
+        f"retention_segments={(audit_status or {}).get('retention_segments')} "
+        f"retention_manifest_exists={(audit_status or {}).get('retention_manifest_exists')} "
+        f"retention_pruned_segments={(audit_status or {}).get('retention_pruned_segments')}",
     )
 
     if not args.skip_mcp:
