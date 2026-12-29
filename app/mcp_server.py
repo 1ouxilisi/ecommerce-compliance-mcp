@@ -6,6 +6,7 @@ HTTP 传输下支持可选的 `X-API-Key` 多租户鉴权、独立限流与统�
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .audit import AuditLog, hash_texts, sanitize_request_id, utc_now
 from .auth import ApiKeyStore
@@ -92,10 +94,36 @@ def _reset_runtime_state() -> None:
         _limiters = None
 
 
+def _validate_production_config() -> None:
+    app_env = (os.getenv("APP_ENV", "development") or "development").strip().lower()
+    if app_env not in ("production", "prod"):
+        return
+    errors: list[str] = []
+    if not _get_store().enabled:
+        errors.append("API_KEY or API_KEYS is required")
+    if not _env_bool("MCP_AUTH_REQUIRED", False):
+        errors.append("MCP_AUTH_REQUIRED must be 1")
+    audit = _get_audit()
+    if audit.path is None or not audit.enabled:
+        errors.append("AUDIT_LOG_PATH is required and must be writable")
+    else:
+        if not audit.fail_closed:
+            errors.append("AUDIT_FAIL_CLOSED must be 1")
+        if audit.max_bytes <= 0:
+            errors.append("AUDIT_MAX_BYTES must be greater than 0")
+        if audit.last_error:
+            errors.append(f"audit runtime error: {audit.last_error}")
+    if errors:
+        message = "invalid production MCP configuration: " + "; ".join(errors)
+        logger.error(message)
+        raise RuntimeError(message)
+
+
 def _initialize_runtime() -> None:
     _get_store()
     _get_audit()
     _get_limiters()
+    _validate_production_config()
 
 
 def _max_text_length() -> int:
@@ -116,6 +144,7 @@ mcp = FastMCP(
     ),
     host=os.getenv("MCP_HOST", "127.0.0.1"),
     port=_env_int("MCP_PORT", 8001),
+    max_request_body_size=_env_int("MAX_REQUEST_BYTES", 1024 * 1024),
 )
 
 
@@ -412,11 +441,74 @@ def _apply_http_env() -> None:
     mcp.settings.port = port
 
 
+class _McpHttpAuthMiddleware:
+    """在 HTTP 传输层统一校验 X-API-Key，覆盖握手与工具调用前的所有 /mcp 请求。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path", ""))
+        mcp_path = mcp.settings.streamable_http_path.rstrip("/") or "/mcp"
+        if path != mcp_path and not path.startswith(mcp_path + "/"):
+            await self.app(scope, receive, send)
+            return
+        headers = {
+            key.lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+        }
+        presented = headers.get(b"x-api-key", "").strip()
+        store = _get_store()
+        required = _env_bool("MCP_AUTH_REQUIRED", False)
+        entry = store.authenticate(presented) if store.enabled and presented else None
+        unauthorized = (presented and store.enabled and entry is None) or (
+            required and entry is None
+        )
+        if not unauthorized:
+            await self.app(scope, receive, send)
+            return
+        payload = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "error": {"code": -32001, "message": "unauthorized: invalid or missing X-API-Key"},
+                "id": None,
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                    (b"x-content-type-options", b"nosniff"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+
 def main() -> None:
     _initialize_runtime()
     transport = os.getenv("MCP_TRANSPORT", "stdio").strip() or "stdio"
     if transport != "stdio":
         _apply_http_env()
+    if transport == "streamable-http":
+        import uvicorn
+
+        http_app = _McpHttpAuthMiddleware(mcp.streamable_http_app())
+        uvicorn.run(
+            http_app,
+            host=mcp.settings.host,
+            port=mcp.settings.port,
+            log_level=mcp.settings.log_level.lower(),
+        )
+        return
     mcp.run(transport=transport)  # type: ignore[arg-type]
 
 

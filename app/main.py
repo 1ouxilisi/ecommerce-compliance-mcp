@@ -20,8 +20,14 @@ from . import __version__
 from .audit import AuditExportStreamError, AuditLog, hash_texts, sanitize_request_id, utc_now
 from .auth import ApiKeyStore
 from .engine import ComplianceEngine, load_rules
-from .metrics import Metrics
+from .metrics import DURATION_BUCKETS, Metrics
 from .ratelimit import RateLimiterPool
+from .runtime import (
+    DEFAULT_MAX_REQUEST_BYTES,
+    RuntimeMiddleware,
+    configure_logging,
+    production_config_errors,
+)
 from .schemas import BatchCheckRequest, CheckOptions, CheckRequest
 from .service import CheckInputError, build_batch_result, rules_summary, validate_text
 
@@ -52,23 +58,43 @@ def error_response(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_logging()
     rules_path = Path(os.getenv("RULES_PATH", str(DEFAULT_RULES_PATH)))
     ruleset = load_rules(rules_path)
     app.state.engine = ComplianceEngine(ruleset)
     app.state.max_text_length = _env_int("MAX_TEXT_LENGTH", 5000)
     app.state.max_batch_size = _env_int("MAX_BATCH_SIZE", 50)
+    app.state.max_request_bytes = _env_int("MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES)
+    app.state.access_log_enabled = _env_bool("ACCESS_LOG_ENABLED", True)
+    app.state.docs_enabled = _DOCS_ENABLED
+    app.state.app_env = (os.getenv("APP_ENV", "development") or "development").strip().lower()
     app.state.key_store = ApiKeyStore.from_env()
     app.state.limiters = RateLimiterPool(_env_int("RATE_LIMIT_PER_MINUTE", 10))
     app.state.audit = AuditLog(os.getenv("AUDIT_LOG_PATH", "").strip())
     app.state.metrics = Metrics()
+    if app.state.app_env in ("production", "prod"):
+        config_errors = production_config_errors(
+            app.state, cors_origins=list(getattr(app.state, "cors_origins", []))
+        )
+        if config_errors:
+            message = "invalid production configuration: " + "; ".join(config_errors)
+            logger.error(message)
+            raise RuntimeError(message)
     logger.info(
-        "rules loaded: version=%s groups=%d keywords=%d auth_enabled=%s audit_enabled=%s audit_fail_closed=%s",
+        "service started: version=%s app_env=%s rules=%s groups=%d keywords=%d "
+        "auth_enabled=%s audit_enabled=%s audit_fail_closed=%s docs_enabled=%s "
+        "max_request_bytes=%d cors_origins=%d",
+        __version__,
+        app.state.app_env,
         ruleset.version,
         len(ruleset.groups),
         ruleset.keyword_count,
         app.state.key_store.enabled,
         app.state.audit.enabled,
         app.state.audit.fail_closed,
+        app.state.docs_enabled,
+        app.state.max_request_bytes,
+        len(getattr(app.state, "cors_origins", [])),
     )
     yield
 
@@ -132,35 +158,26 @@ async def access_guard(request: Request, call_next):
     return await call_next(request)
 
 
-@app.middleware("http")
-async def metrics_guard(request: Request, call_next):
-    """记录请求、检测次数和 5xx 错误，供 /metrics 暴露。"""
-    metrics: Metrics | None = getattr(request.app.state, "metrics", None)
-    if metrics is not None:
-        path = request.url.path
-        metrics.record_request(
-            is_check=path in (
-                "/api/v1/ecommerce/compliance/check",
-                "/api/v1/ecommerce/compliance/check/batch",
-            )
-        )
-    try:
-        response = await call_next(request)
-    except Exception:
-        if metrics is not None:
-            metrics.record_error()
-        raise
-    if metrics is not None and response.status_code >= 500:
-        metrics.record_error()
-    return response
+def _cors_origins_from_env() -> list[str]:
+    raw = os.getenv("CORS_ALLOW_ORIGINS")
+    if raw is None:
+        # 未显式配置时保持本地开发兼容；生产模式由配置校验禁止 '*'
+        return ["*"]
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
-)
+CORS_ALLOW_ORIGINS = _cors_origins_from_env()
+app.state.cors_origins = CORS_ALLOW_ORIGINS
+if CORS_ALLOW_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ALLOW_ORIGINS,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
+    )
+# RuntimeMiddleware 最后添加，作为最外层统一处理请求 ID、请求体上限、安全头、访问日志与延迟指标
+app.add_middleware(RuntimeMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
@@ -203,6 +220,32 @@ async def healthz(request: Request) -> dict[str, Any]:
     }
 
 
+@app.get("/readyz")
+async def readyz(request: Request) -> Any:
+    """就绪探针：规则引擎已加载且审计运行时健康时返回 200，否则返回 503。"""
+    engine = getattr(request.app.state, "engine", None)
+    audit: AuditLog | None = getattr(request.app.state, "audit", None)
+    audit_health = audit.health() if audit is not None else {
+        "enabled": False,
+        "configured": False,
+        "healthy": True,
+        "fail_closed": False,
+    }
+    checks = {
+        "rules": "ok" if engine is not None else "failed",
+        "audit": "ok" if bool(audit_health.get("healthy")) else "failed",
+    }
+    ready = all(value == "ok" for value in checks.values())
+    body = {
+        "status": "ready" if ready else "not_ready",
+        "service_version": __version__,
+        "checks": checks,
+    }
+    if not ready:
+        return JSONResponse(status_code=503, content=body)
+    return body
+
+
 @app.get("/metrics", include_in_schema=False)
 async def metrics_endpoint(request: Request) -> PlainTextResponse:
     metrics: Metrics = request.app.state.metrics
@@ -236,9 +279,23 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_checks_total Total compliance check requests.",
         "# TYPE ecommerce_compliance_checks_total counter",
         f"ecommerce_compliance_checks_total {int(snapshot['checks_total'])}",
+        "# HELP ecommerce_compliance_requests_in_flight Current in-flight HTTP requests.",
+        "# TYPE ecommerce_compliance_requests_in_flight gauge",
+        f"ecommerce_compliance_requests_in_flight {int(snapshot['requests_in_flight'])}",
+        "# HELP ecommerce_compliance_request_duration_seconds HTTP request latency in seconds.",
+        "# TYPE ecommerce_compliance_request_duration_seconds histogram",
+        *[
+            f'ecommerce_compliance_request_duration_seconds_bucket{{le="{bound}"}} '
+            f"{int(snapshot['duration_buckets'][index])}"
+            for index, bound in enumerate(DURATION_BUCKETS)
+        ],
+        f'ecommerce_compliance_request_duration_seconds_bucket{{le="+Inf"}} '
+        f"{int(snapshot['duration_count'])}",
+        f"ecommerce_compliance_request_duration_seconds_sum {float(snapshot['duration_sum']):.6f}",
+        f"ecommerce_compliance_request_duration_seconds_count {int(snapshot['duration_count'])}",
         "# HELP ecommerce_compliance_uptime_seconds Process uptime in seconds.",
         "# TYPE ecommerce_compliance_uptime_seconds gauge",
-        f"ecommerce_compliance_uptime_seconds {snapshot['uptime_seconds']:.3f}",
+        f"ecommerce_compliance_uptime_seconds {float(snapshot['uptime_seconds']):.3f}",
         "# HELP ecommerce_compliance_rules Loaded rule counts.",
         "# TYPE ecommerce_compliance_rules gauge",
         f'ecommerce_compliance_rules{{kind="groups"}} {meta["groups"]}',
@@ -297,6 +354,9 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
 
 
 def _request_id(request: Request) -> str:
+    state_value = getattr(request.state, "request_id", None)
+    if isinstance(state_value, str) and state_value:
+        return state_value
     return sanitize_request_id(request.headers.get("x-request-id"))
 
 

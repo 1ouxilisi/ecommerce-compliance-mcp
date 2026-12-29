@@ -2,16 +2,16 @@
 
 > 面向智能体与自动化营销流程的前置风险预审工具，覆盖《广告法》及主流电商平台直播违规规则，识别营销话术风险点，输出结构化结果。提供 REST 与 MCP 两种接入方式，可无缝接入直播脚本生成、客服自动回复、短视频文案等自动化链路。
 
-## 项目摘要（v0.5.62 最终展示版）
+## 生产部署摘要（v0.6.0）
 
-- **问题**：直播电商话术需要在进入自动化链路前完成快速合规预审，同时能解释命中依据，并提供可离线验证的审计证据。
-- **做了什么**：确定性规则层（24 组 / 385 词 / 34 正则）+ REST/MCP 共用服务层 + 哈希链/Ed25519 审计与外部证据链（检查点、多镜像、见证与法定人数、RFC 6962 风格透明日志、告警接收端、策略/锚序列防回滚状态）。
-- **关键结果**：规则评测 `95/95`（高危 `51/51`、干净样本误报 `0/35`）；全量测试 `317 passed`；Docker 镜像构建与 dev/prod 四阶段实机验收通过（每环境 235 个探针结果键，共 470 个、31 套探针）。
-- **交付与自检**：55 个测试文件、规则评测一键复跑、`scripts/docker_smoke.py` 容器验收，以及 dev/prod 四阶段实机验收记录。
-- **入口**：[中文 Case Study](CASE-STUDY.md) · [English Case Study](CASE-STUDY.en.md) · [REST API](docs/api-spec.md) · [MCP](docs/mcp.md) · [Docker/部署](docs/docker.md) · [评测报告](reports/BENCHMARK.md)
-- **边界**：95 条为仓库内自建规则评测，不等于第三方独立评测；证据链依赖本地/离线根私钥，不提供 HSM、在线时间戳或跨主机共识；规则层不覆盖语义暗示与多语种；合规结果不构成法律意见。
+- **定位**：可自部署的电商直播话术合规预检网关，提供 REST 与 MCP（stdio / Streamable HTTP）两种接入方式，检测层为确定性规则，不调用大模型。
+- **核心能力**：规则库 v1.7（24 组 / 385 词条 / 34 正则）+ 多租户 `X-API-Key` 鉴权与限流 + 哈希链/Ed25519 审计与离线证据链（审计轮转、锚点与历史链、检查点、见证/法定人数、透明日志、告警接收端、策略与锚序列防回滚状态）。
+- **v0.6.0 生产运行层**：`APP_ENV=production` 启动期配置强校验；`/readyz` 就绪探针（审计退化返回 503）；`MAX_REQUEST_BYTES` 请求体上限（默认 1MiB，413/1007）；`X-Request-ID`、安全响应头与 API `Cache-Control: no-store`；结构化 JSON 访问日志；`/metrics` 增加 in-flight 与延迟直方图；MCP `/mcp` 在 HTTP 传输层统一校验 `X-API-Key`；Docker Compose 生产栈默认开启 `AUDIT_FAIL_CLOSED=1`、10MiB 审计轮转、`MCP_AUTH_REQUIRED=1` 与 MCP 独立限流。
+- **本机验收结果（2026-12-29，单机生产栈）**：全量测试 `328 passed`；规则评测 `95/95`（高危 `51/51`、干净样本误报 `0/35`）；生产栈 API/MCP 容器均 `healthy`；生产 TLS 冒烟 `11/11` 通过；负载测试（临时放宽限流至 6000/min，验收后恢复默认 60/min）`500` 请求、并发 `20`、`0` 失败、`162.66 req/s`、`p50 90.7ms` / `p95 125.3ms` / `p99 213.1ms`。
+- **入口**：[Docker/部署](docs/docker.md) · [部署手册](deploy/README.md) · [REST API](docs/api-spec.md) · [MCP](docs/mcp.md) · [评测报告](reports/BENCHMARK.md) · [生产冒烟记录](reports/prod-smoke-v0.6.0.json) · [负载测试记录](reports/load-test-v0.6.0-500x20.json)
+- **边界**：当前为单机部署（非多节点集群）；限流为单进程内存计数；审计链当前保持 `sha256` 未启用 `AUDIT_HMAC_KEY` 以兼容既有审计链；95 条为仓库内自建规则评测，不等同于第三方独立评测；规则层不覆盖语义暗示与多语种；合规结果不构成法律意见。
 
-**English at a glance:** A deterministic e-commerce livestream compliance gateway with REST/MCP access and an offline-verifiable audit/evidence chain (hash-linked audit logs, Ed25519 signatures, checkpoints, witnesses and quorum, RFC 6962-style transparency log, alert receiver, and chained anti-rollback states). Self-hosted rule evaluation: **95/95** (high-risk **51/51**, clean false positives **0/35**); full test suite: **317 passed**; Docker build and four-phase dev/prod live acceptance passed (235 probe result keys per environment, 470 total across 31 suites). Read the [English Case Study](CASE-STUDY.en.md) or [中文 Case Study](CASE-STUDY.md); quick start below.
+**English at a glance:** A self-hostable e-commerce livestream compliance gateway with deterministic rules, REST/MCP access, and an offline-verifiable audit/evidence chain. v0.6.0 adds production runtime hardening (startup config validation, `/readyz`, request-body limit, request IDs, security headers, structured access logs, in-flight/latency metrics, and HTTP-layer MCP API-key enforcement). Self-hosted evaluation: **95/95** (high-risk **51/51**, clean false positives **0/35**); full test suite: **328 passed**; production smoke: **11/11**; load test: **500 requests / concurrency 20 / 0 failures / p95 125.3 ms**. See [Docker/deployment](docs/docker.md) and the [API spec](docs/api-spec.md).
 
 ## 核心检测维度
 
@@ -51,7 +51,8 @@ ecommerce-compliance-mcp/
 │   ├── auth.py               # 多租户 API Key 解析与校验（兼容 API_KEY）
 │   ├── audit.py              # 合规审计 JSONL 留痕、哈希链、轮转、锚点、Ed25519 签名与导出
 │   ├── main.py               # FastAPI 入口，单条/批量/规则/审计接口与中间件
-│   ├── metrics.py            # 进程内请求/检测计数，供 /metrics 暴露
+│   ├── metrics.py            # 进程内请求/检测计数与延迟直方图，供 /metrics 暴露
+│   ├── runtime.py            # 生产运行层：请求 ID、请求体上限、安全头、访问日志、生产配置校验
 │   ├── mcp_server.py         # MCP 入口，stdio / streamable-http
 │   ├── service.py            # REST 与 MCP 共用的校验与结果组装
 │   ├── engine.py             # 规则加载、归一化匹配、正则与区间去重
@@ -66,6 +67,8 @@ ecommerce-compliance-mcp/
 │   ├── build_rules.py        # 从规则源生成合并规则库
 │   ├── evaluate.py           # 规则层评测，生成 reports/BENCHMARK.md
 │   ├── docker_smoke.py       # 构建 api/mcp 镜像并跑容器验收（含 Ed25519 冒烟）
+│   ├── load_test.py          # 生产 HTTP 负载测试（并发、p50/p95/p99 与阈值退出码）
+│   ├── prod_smoke.py         # 生产 TLS 入口/就绪/鉴权/审计/MCP 冒烟验收
 │   ├── generate_audit_signing_key.py # 生成 Ed25519 审计签名私钥/公钥
 │   ├── sign_revocation_list.py # 用 Ed25519 私钥签发可热加载的审计吊销列表（CRL）
 │   ├── verify_audit_bundle.py # 离线校验审计证据包与签名吊销列表（HMAC 仅标准库；Ed25519 需 cryptography）
@@ -171,10 +174,17 @@ docker compose -f docker-compose.prod.yml up -d --build
 | `MCP_TRANSPORT` | `stdio` | MCP 运行方式：`stdio` / `streamable-http` / `sse` |
 | `MCP_HOST` | `127.0.0.1` | MCP HTTP 模式监听地址 |
 | `MCP_PORT` | `8001` | MCP HTTP 模式监听端口 |
-| `MCP_AUTH_REQUIRED` | `0` | MCP 工具层是否强制 `X-API-Key`；默认关闭以兼容 Dify / 内部调用 |
+| `MCP_AUTH_REQUIRED` | `0` | MCP 是否强制 `X-API-Key`；开启后 HTTP 传输层在 `/mcp` 握手前与工具调用层统一校验，默认关闭以兼容 Dify / 内部调用 |
 | `MCP_RATE_LIMIT_PER_MINUTE` | `0` | MCP 工具层独立限流（按租户或匿名 IP，0 关闭）；租户可用 `rate_limit` 覆盖 |
+| `APP_ENV` | `development` | `production`/`prod` 时启用启动期生产配置强校验，缺少 API key、MCP 鉴权、审计失败关闭或审计轮转配置会拒绝启动 |
+| `MAX_REQUEST_BYTES` | `1048576` | API 与 MCP HTTP 请求体上限（字节），超限返回 413 / code `1007` |
+| `ACCESS_LOG_ENABLED` | `1` | 是否输出结构化 JSON 访问日志（含 request_id、状态码、耗时） |
+| `LOG_LEVEL` | `INFO` | 日志级别：`DEBUG` / `INFO` / `WARNING` / `ERROR` |
+| `CORS_ALLOW_ORIGINS` | 空 | 允许的跨域来源，逗号分隔；留空表示不发送跨域允许头 |
 
 `API_KEY` / `API_KEYS` 同时用于 REST 与 MCP 的 `X-API-Key` 校验；MCP 仅在 HTTP 请求中读取 `X-API-Key`（不会把 Caddy 的 `Authorization: Bearer` 当 API Key）。MCP 工具调用会写入同一份 `AUDIT_LOG_PATH`，端点记为 `mcp:check` / `mcp:batch` / `mcp:rules`，`transport` 为 `http` 或 `stdio`。`GET /api/v1/audit/summary` 可查 1–168 小时审计汇总：普通租户只能看自己，`admin` 可看全部或按 `tenant` 过滤；`GET /api/v1/audit/entries` 支持 1–720 小时时间窗与 `tenant`/`endpoint`/`risk_level`/`status`/`request_id` 过滤及 `offset`/`limit` 分页（最新在前，跨归档段读取，`tenant` 仅本租户、`admin` 可看全部）。审计条目带 `seq`/`prev_hash`/`entry_hash` 哈希链，可用 `GET /api/v1/audit/verify` 校验完整性（多租户模式仅 `admin`；旧的 v0.5.1 及更早记录计为 `legacy_entries` 不报错）。设置 `AUDIT_MAX_BYTES` 后按大小轮转归档（`audit.jsonl.00000001`…），跨段继续同一哈希链，校验、摘要与明细自动覆盖当前文件和全部归档段。可选设置 `AUDIT_ANCHOR_PATH` 将最新链头原子写入独立锚点（配 `AUDIT_HMAC_KEY` 时带签名），`GET /api/v1/audit/verify` 会对比锚点，检出尾部截断、当前文件被删与整链重写；结果新增 `anchor` 字段（`configured`/`exists`/`valid`/`seq`/`head_hash`/`algorithm`/`updated_at`/`reason`），锚点不一致时 `valid=false`。`GET /api/v1/audit/export`（多租户仅 `admin`）导出完整审计证据包：`manifest`（计数、首尾 seq、链头、分段统计、锚点状态；配置 Ed25519 签名私钥时带 `signature_algorithm=ed25519`、`key_id`、公钥 `public_key` 与 Ed25519 签名，否则配 `AUDIT_HMAC_KEY` 时带 manifest HMAC 签名）+ 全部解析后的审计条目（含 legacy 条目、不含原文）；可用 `python scripts/verify_audit_bundle.py --bundle bundle.json --hmac-key "$AUDIT_HMAC_KEY"` 或 Ed25519 公钥 `--public-key audit_signing_public.pem` 在离线机器校验签名、链哈希、seq 连续性与 manifest 计数/链头；密钥对用 `python scripts/generate_audit_signing_key.py --out-dir ./secrets` 生成。注意：若同时配置了 `AUDIT_HMAC_KEY`，链条目哈希仍为 `hmac-sha256`，离线校验需同时传 `--hmac-key` 与 `--public-key`；只希望外部凭公钥独立验签时不要配置 `AUDIT_HMAC_KEY`（链用 `sha256`，manifest 与锚点由 Ed25519 保护）。未配置任何签名时为 `sha256` 未签名包（链一致性仍校验，但不防 manifest 整体重写）。`GET /api/v1/audit/status`（多租户仅 `admin`）返回当前进程审计运行时状态、写入计数与 `signature_algorithm`/`signing_configured`/`signing_key_id`/`revoked_key_count`/`revoked_key_ids`/`revocation_list_configured`/`revocation_list_version`/`revocation_list_issued_at`/`revocation_list_next_update`/`revocation_list_sha256`/`revocation_list_authority_key_id`/`revocation_list_load_count`/`revocation_list_error`（不扫描审计日志、不泄露私钥）；`/healthz` 新增 `audit` 概览并在审计不健康时将 `status` 置为 `degraded`，`/metrics` 新增 `ecommerce_compliance_audit_*` 指标（含 `audit_signing_configured`、`audit_revoked_keys`、`audit_revocation_list_configured`、`audit_revocation_list_version`、`audit_revocation_list_loads_total`）。配置签名吊销列表（`AUDIT_SIGNING_REVOCATION_LIST_PATH` + `AUDIT_SIGNING_REVOCATION_PUBLIC_KEY`/`_PATH`）后，运行期修改 CRL 文件即热加载并校验签发方签名、`crl_version` 单调递增与 `next_update` 未过期；回滚/同版本冲突/过期/验签失败均保留上次有效状态并失败关闭，当前签名密钥被新 CRL 吊销时立即停签，更高版本撤销误吊销后需成功写入一条记录才恢复 `healthy=true`；可用 `python scripts/sign_revocation_list.py --private-key ... --crl-version N --revoked-key-id ... --out crl.json` 签发，离线 `verify_audit_bundle.py` 支持 `--revocation-list` 与 `--revocation-public-key` 校验同一文件。配置 `AUDIT_ANCHOR_HISTORY_PATH` 后，每次写入锚点同时追加独立锚点历史链（每条含 `history_seq`/`prev_hash`/`entry_hash` 与完整锚点快照），`verify`/`export` 新增 `anchor_history` 评估：历史尾超过当前锚点 seq 报 `anchor rollback detected`（可检出审计日志与锚点被一起回滚到旧的合法自洽快照），历史落后报 `anchor history behind anchor`，同 seq 链头不一致报 `anchor history head mismatch`，历史被篡改报 `entry_hash mismatch`/`invalid JSON`，历史缺失/为空/不连续分别报 `anchor history missing`/`empty`/`invalid` 并使 `valid=false`；`/audit/status` 新增 `anchor_history_configured`，`/metrics` 新增 `ecommerce_compliance_audit_anchor_history_configured`。默认 `AUDIT_FAIL_CLOSED=0` 保持兼容；设为 `1` 后，审计写入或锚点更新失败时 REST 检测成功响应返回 HTTP 503 / code `1006`，MCP 工具成功调用抛出 `RuntimeError: audit unavailable`，避免“未留痕仍返回成功”。
+
+**生产运行层（v0.6.0）**：`docker-compose.prod.yml` 默认设置 `APP_ENV=production`、`AUDIT_FAIL_CLOSED=1`、`AUDIT_MAX_BYTES=10485760`、`MAX_REQUEST_BYTES=1048576`、`MCP_AUTH_REQUIRED=1`、`MCP_RATE_LIMIT_PER_MINUTE=60`，启动时校验不满足会拒绝启动。API 健康检查改走 `/readyz`（审计健康返回 200/ready，退化返回 503）；响应带 `X-Request-ID`、安全头与 `Cache-Control: no-store`；`/metrics` 增加 in-flight 与延迟直方图。生产验收命令：`python scripts/prod_smoke.py --api-base https://api.example.com --mcp-base https://mcp.example.com --api-key "$API_KEY" --mcp-token "$MCP_TOKEN" --expect-version 0.6.0`；负载测试：`python scripts/load_test.py --url https://api.example.com/api/v1/ecommerce/compliance/check --api-key "$API_KEY" --concurrency 20 --requests 500`。
 
 ## 快速接入
 
@@ -213,6 +223,7 @@ curl -X POST https://你的域名/api/v1/ecommerce/compliance/check/batch \
 
 ## 更新日志
 
+- v0.6.0 2026-12-29：生产运行层硬化。新增 `app/runtime.py`（请求 ID 注入与 `X-Request-ID` 响应头、默认 1MiB 可配置请求体上限 413/1007、安全响应头、API 响应 `Cache-Control: no-store`、结构化 JSON 访问日志、in-flight 与延迟直方图）；新增 `/readyz` 就绪探针（审计退化返回 503）；`APP_ENV=production/prod` 启动期强校验生产必需配置；MCP `/mcp` 在 HTTP 传输层统一校验 `X-API-Key`（覆盖握手前请求），并配置请求体上限；`Dockerfile` API 健康检查改走 `/readyz`；`docker-compose.prod.yml` 默认开启生产配置与 MCP 鉴权/独立限流；新增 `scripts/load_test.py` 与 `scripts/prod_smoke.py`。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - v0.5.31 2026-12-24：`scripts/fetch_audit_checkpoint.py` 为钉扎清单防重放状态增加跨进程文件锁。新增 `--witness-signer-pin-state-lock-timeout`（默认 `30` 秒，可读取 `AUDIT_WITNESS_SIGNER_PIN_STATE_LOCK_TIMEOUT`，须为非负有限数，非法值预检退出码 2 且零写入）控制等待 `<state>.lock` 锁文件的时长（POSIX `flock` / Windows `msvcrt.locking`，锁文件权限 `0600` 且释放后保留以保持互斥）。采集器在全部预检通过后、拉取检查点前以独占方式加锁，并在锁内二次读取状态文件并重新校验 `bundle_seq` 与清单指纹：若预检与加锁之间状态已被其他采集器推进，立即以退出码 2 拒绝低序号重放或同序号分叉，不拉取、不写归档/镜像/锚点/状态；等待超时报 `timed out waiting for pin bundle state lock after Ns`，同样在拉取前退出码 2。锁持有覆盖拉取、验证、归档写入与状态持久化全过程，成功或失败路径均释放；采集摘要 `witness_pin_bundle_state` 新增 `lock_path` 与 `lock_wait_ms`。`--verify-only` 不涉及清单、状态与文件锁。服务端接口、归档格式、审计写入与规则行为不变。
 - v0.5.32 2026-12-24：`scripts/fetch_audit_checkpoint.py` 为外部签名器增加调用审计与调用次数上限。新增 `--witness-signer-audit-log`（默认读取 `AUDIT_WITNESS_SIGNER_AUDIT_LOG`），配置后每次外部签名器子进程调用（`describe`/`sign`，覆盖 witness/manifest/anchor 角色）以紧凑 JSONL 追加写入指定路径（文件权限 `0600`，父目录按需创建），每条仅含 `audit_version=1`、UTC `recorded_at`、`role`、`operation`、`outcome`、`exit_code`、`duration_ms`、`key_id` 与 `command`（仅可执行文件名），不记录 payload、签名、stdout/stderr 或私钥；失败结果细分 `timeout`/`os_error`/`nonzero_exit`/`empty_response`/`invalid_json`/`malformed_response`/`unsupported_protocol`，日志写入失败在拉取前以退出码 2 失败关闭。新增 `--witness-signer-max-calls`（默认读取 `AUDIT_WITNESS_SIGNER_MAX_CALLS`，默认 `0` 不限制），须为非负整数（非法值退出码 2 且零写入），在每个签名器子进程启动前扣减预算，达到上限后拒绝调用并报 `witness signer call budget exceeded: limit N`、退出码 2、不拉取不写归档，日志记 `outcome=denied_budget`；全部 `describe` 完成后、拉取前还会按本次外部角色与锚点数量核算最坏所需调用总数，若剩余预算不足同样在拉取前退出码 2 零写入，避免签名阶段中途超限。成功采集摘要顶层新增 `witness_signer_audit`（`total_calls`/`successful_calls`/`failed_calls`/`denied_calls`/`records_written`/`max_calls`/`log_enabled`/`log_path` 与三角色 `by_role` 统计）；`--verify-only` 未提供签名器命令时不调用外部签名器、不写审计日志。未配置新参数时行为与 v0.5.31 一致；服务端接口、归档格式与规则行为不变。
 - v0.5.33 2026-12-24：`scripts/fetch_audit_checkpoint.py` 将签名钉扎策略清单绑定进已签名见证记录，防止防重放状态文件被删除或回滚后重放旧清单。当采集提供 `--witness-signer-pin-file` 并写入 witness 时，已签名 `witness.json` 与 `witness_history.jsonl` 记录新增 `signer_pin_bundle_version`、`signer_pin_bundle_seq`、`signer_pin_bundle_sha256`、`signer_pin_bundle_policy_id`、`signer_pin_bundle_signer_key_id` 字段，随 witness 签名、见证历史链与外部锚点一起受保护；旧版无绑定字段的 witness 记录保持兼容。采集器取得状态锁后、拉取检查点前从最新 witness 与见证历史（活动文件及封存段）反向读取最近绑定高水位：`bundle_seq` 低于高水位报 `pin bundle replay detected: bundle_seq X is lower than witnessed Y`，同序号但清单指纹不同报 `pin bundle sequence divergence detected at bundle_seq X against witnessed binding`，即使 `signer_pin_state.json` 被删除或回滚到旧版本也退出码 2、不拉取不写归档/镜像/状态。成功采集摘要 `witness_pin_bundle_state` 新增 `witness_binding_status`（`matched`/`advanced`/`null`）与 `witness_bound_bundle_seq`，`witness` 摘要新增 `signer_pin_bundle_bound`、`signer_pin_bundle_seq`、`signer_pin_bundle_sha256`、`signer_pin_bundle_policy_id`。离线 `--verify-only` 校验绑定字段组完整性/格式，并要求见证历史中绑定序号单调递增、同序号指纹不分叉（报 `witness history signer_pin_bundle_seq rollback detected` / `witness history signer_pin_bundle sequence divergence detected`）。未提供钉扎清单时行为与 v0.5.32 一致，服务端接口、规则行为不变。

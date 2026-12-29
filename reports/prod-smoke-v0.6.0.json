@@ -1,0 +1,74 @@
+{
+  "api_base": "https://api.localhost",
+  "mcp_base": "https://mcp.localhost",
+  "expect_version": "0.6.0",
+  "passed": true,
+  "checks": [
+    {
+      "name": "healthz",
+      "passed": true,
+      "http_status": 200,
+      "detail": "version=0.6.0 audit_healthy=True"
+    },
+    {
+      "name": "readyz",
+      "passed": true,
+      "http_status": 200,
+      "detail": "{\"rules\": \"ok\", \"audit\": \"ok\"}"
+    },
+    {
+      "name": "docs_disabled",
+      "passed": true,
+      "http_status": 404,
+      "detail": "DOCS_ENABLED=0"
+    },
+    {
+      "name": "check_requires_api_key",
+      "passed": true,
+      "http_status": 401,
+      "detail": "code=1004"
+    },
+    {
+      "name": "check_authenticated",
+      "passed": true,
+      "http_status": 200,
+      "detail": "risk=high request_id_header=True"
+    },
+    {
+      "name": "metrics_requires_api_key",
+      "passed": true,
+      "http_status": 401,
+      "detail": ""
+    },
+    {
+      "name": "metrics_authenticated",
+      "passed": true,
+      "http_status": 200,
+      "detail": ""
+    },
+    {
+      "name": "audit_chain_verify",
+      "passed": true,
+      "http_status": 200,
+      "detail": "valid=True"
+    },
+    {
+      "name": "mcp_requires_bearer",
+      "passed": true,
+      "http_status": 401,
+      "detail": ""
+    },
+    {
+      "name": "mcp_requires_api_key",
+      "passed": true,
+      "http_status": 401,
+      "detail": "code=-32001"
+    },
+    {
+      "name": "mcp_initialize",
+      "passed": true,
+      "http_status": 200,
+      "detail": "bytes=743"
+    }
+  ]
+}

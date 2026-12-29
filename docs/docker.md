@@ -26,8 +26,8 @@ docker info
 构建并启动（在仓库根目录）：
 
 ```bash
-docker build --target api -t ecommerce-compliance-mcp:0.5.44 .
-docker build --target mcp -t ecommerce-compliance-mcp:0.5.44-mcp .
+docker build --target api -t ecommerce-compliance-mcp:0.6.0 .
+docker build --target mcp -t ecommerce-compliance-mcp:0.6.0-mcp .
 docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up -d
 ```
 
@@ -88,6 +88,8 @@ v0.5.37：离线脚本 `scripts/verify_signer_audit_log.py` 新增联合验证�
 
 v0.5.43：透明日志监控证明 Ed25519 签名、失败告警 JSONL、顺序调度器与联合验证绑定。`scripts/transparency_log_monitor.py` 新增 `--attestation-key` 与 `--attestation-out`（必须成对提供）：每次监控运行（无论成功或失败）生成 `attestation_version=1`、`attestation_type="frame_pilot_transparency_monitor_attestation"` 的 Ed25519 监控证明；证明绑定规范化监控报告摘要 `report_sha256`（canonical JSON JSON 的 SHA-256）及 `report_valid`、`mirror_count`、`all_mirrors_consistent`、`observed_tree_lag`/`max_tree_lag`/`tree_lag_ok`、`state_used`/`state_checked`/`state_consistent`/`state_updated`/`state_observation_count`、`highest_tree_size`/`highest_root_hash`、`error_count` 等声明，签名者 `attestation_key_id` 为 `ed25519:<sha256(raw_pub)[:16]>`；有效报告必须 `all_mirrors_consistent=true`、`error_count=0` 且最高树非空，失败报告 `report_valid=false` 且最高树/根为 null；`validate_monitor_attestation`/`verify_monitor_attestation` 严格校验字段、版本、时间、布尔、树大小/根哈希与签名，并可选核对 `expected_log_id`、`expected_checkpoint_key_id` 与原始报告摘要。新增 `--alert-file`：配置、状态、锁、运行或写入失败时通过状态文件跨进程锁原子追加 JSONL 告警（`alert_version=1`、`alert_type="frame_pilot_transparency_monitor_alert"`、`severity`、`exit_code`、`log_id`、`report_valid`、`report_sha256`、`report_file`、`error_count`、`errors` 前 20 条、`state_updated`）；成功运行不追加告警，告警写入失败返回退出码 2。新增 `scripts/transparency_log_monitor_scheduler.py` 顺序调度器：按 `monitor_%06d.json` 与 `monitor_%06d.attestation.json` 续跑不覆盖，维护 `scheduler_state.json`，支持 `--interval`、`--max-runs`、`--stop-on-failure`、`--max-consecutive-failures`、`--monitor-timeout`、`--monitor-script`、`--scheduler-state-file` 与 `--summary-out`，禁止透传 `--out`/`--attestation-out`，SIGINT/SIGTERM 优雅退出；退出码 0 本次无失败、1 有监控失败、2 配置错误。新增 `scripts/verify_monitor_attestation.py` 支持离线独立校验监控证明并可绑定原始报告摘要、`log_id`、日志 `key_id`、最高树大小与根哈希（退出码 0/1/2）。`scripts/verify_signer_audit_log.py` 联合验证新增 `--monitor-attestation`、`--monitor-public-key`、`--monitor-report` 与 `--monitor-expect-log-id`（必须搭配 `--manifest-file`，attestation 必须搭配公钥，其余参数必须搭配 attestation）：校验结构/签名/`key_id`/报告摘要/声明；若同时提供外部锚定回执，强制要求监控证明 `log_id`、`checkpoint_key_id`、`highest_tree_size`、`highest_root_hash` 与回执完全一致；结构非法返回 2，验签/摘要/声明/绑定不一致返回 1 且错误加 `monitor attestation: ` 前缀，验证报告新增 `monitor_attestation_*` 字段；未传监控参数时报告字段保持兼容。新增 `deploy/framepilot-transparency-monitor.service` 与 `deploy/framepilot-transparency-monitor.env.example` systemd 常驻部署模板。服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
 v0.5.44 2026-12-25：透明日志监控证明序列链与防重放绑定。监控证明升级 `attestation_version=2`（校验兼容 v1）：新增 `attestation_sequence` 单调正整数序号与 `previous_attestation_sha256`（上一份完整证明含签名的规范 JSON SHA-256，sequence=1 必须为 null，sequence>1 必须为 64 位小写 hex）；`validate_monitor_attestation` 严格校验链字段与版本，`monitor_attestation_sha256` 计算整份证明摘要，`verify_monitor_attestation` 新增 `expected_sequence`/`previous_attestation_doc` 并返回 `previous_attestation_sha_matches`/`previous_sequence_ok`/`previous_signature_valid`/`chain_valid`，上一份证明签名无效、摘要不符、序号不连续、log_id/checkpoint_key_id/签名者不一致均失败关闭。`scripts/transparency_log_monitor.py` 新增 `--attestation-sequence`（默认 1）与 `--previous-attestation`：seq>1 必须提供上一份证明，seq=1 不得提供；签发前校验上一份证明的结构、序号、log_id、checkpoint_key_id、签名者与签名。`scripts/verify_monitor_attestation.py` 新增 `--expect-sequence`、`--previous-attestation` 并输出链字段。`scripts/transparency_log_monitor_scheduler.py` 在检测到 `--attestation-key` 时自动为每轮注入序号（seq>1 自动引用 `monitor_{seq-1:06d}.attestation.json`），启动时逐份校验已有证明链文件齐全、序号与运行编号一致、签名有效、`previous_attestation_sha256` 与上一份证明摘要一致，并核对调度状态中的证明文件摘要与链摘要；调度状态新增 `last_attestation_sequence` 与 `last_attestation_chain_sha256`，预检不一致返回 2。`scripts/verify_signer_audit_log.py` 联合验证新增 `--monitor-expect-sequence` 与 `--monitor-previous-attestation`，报告新增 `monitor_attestation_sequence`、`monitor_attestation_previous_sha256`、`monitor_attestation_previous_sha_matches`、`monitor_attestation_previous_signature_valid`、`monitor_attestation_chain_valid` 等字段；结构非法返回 2，链或绑定失败返回 1。新增 `scripts/verify_monitor_attestation_chain.py` 目录级整链校验 CLI，扫描 `monitor_*.attestation.json` 与同名报告，逐份校验签名、key_id、报告摘要、声明与配套报告有效性、序号连续、文件名编号与证明序号一致、链摘要与上一份签名，输出链校验报告与最后一份证明摘要，退出码 0 整链有效 / 1 链断裂或校验失败 / 2 输入非法。新增 `tests/test_monitor_attestation_chain.py`（3 项测试）覆盖 v2 链式签发与防重放、调度器自动串联与启动预检失败关闭、独立/联合验证链绑定及目录级链校验。服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
+v0.6.0 2026-12-29：生产运行层硬化。新增 `app/runtime.py`（请求 ID 与响应头、默认 1MiB 可配置请求体上限 413/1007、安全响应头、API `Cache-Control: no-store`、结构化 JSON 访问日志、in-flight 与延迟直方图）；新增 `/readyz` 就绪探针；`APP_ENV=production` 启动期强校验生产配置；MCP `/mcp` HTTP 传输层统一校验 `X-API-Key`；生产 compose 默认开启失败关闭、审计轮转、MCP 鉴权与限流；新增 `scripts/load_test.py` 与 `scripts/prod_smoke.py`。检测规则与业务字段不变。
+
 v0.5.62 2026-12-28：锚钉扎策略状态外部签名锚序列链与持久化锚防回滚状态。策略状态外部锚新增可选成对字段 `anchor_sequence`（正整数）与 `previous_anchor_sha256`（序列 1 必须为 null，序列 >1 必须为前序锚 64 位十六进制摘要），未带链字段的 v0.5.61 状态锚保持兼容但不能搭配持久化锚状态。新增策略状态锚持久化状态文档（`state_version=1`、`state_type="frame_pilot_monitor_alert_checkpoint_witness_set_policy_trust_bundle_trust_root_config_state_anchor_pin_policy_state_anchor_state"`、`anchor_sequence`、`min_pin_policy_sequence`、`pin_policy_sha256`、`anchor_sha256`、`updated_at` 与自哈希 `state_sha256`），跨进程锁与原子写入，拒绝把状态锚整体回放到旧合法锚。状态锚转换拒绝低序号回滚、同序号分叉、跳号、前序摘要失配、`min_pin_policy_sequence`/`pin_policy_sha256` 地板回退与未链接锚；接收端配置锚状态文件时缺失状态文件失败关闭，预检通过后按 initial/advance/idempotent 推进。状态锚签发 CLI 新增 `--anchor-sequence`、`--previous-anchor` 与 `--anchor-state-out`，校验前序锚序号与地板单调后签发链式状态锚并输出对应初始状态。接收端新增 `--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-state <json>`；`/healthz` 暴露状态锚链字段（chained/sequence/previous_sha256）及锚状态配置、序号、最小策略序号、摘要、更新标记与转换结果。离线核验新增 `--policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-state` 与对应报告字段；状态锚回滚/分叉/跳号/前序失配/地板回退/结构非法判定 `valid=false` 并退出码 1，参数缺失或冲突退出码 2。无新参数时保持 v0.5.61 兼容；服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
 v0.5.61 2026-12-28：锚钉扎策略状态外部签名锚。为锚钉扎策略的持久化状态增加由根钥签名的外部锚，锚文档固化最低策略序号 `min_pin_policy_sequence` 与策略摘要 `pin_policy_sha256` 地板，防止攻击者把策略与策略状态一起回滚到旧的合法策略。新增签发 CLI `scripts/sign_monitor_alert_checkpoint_witness_set_policy_trust_bundle_trust_root_config_state_anchor_pin_policy_state_anchor.py`，生成带自哈希的锚文档与根钥 Ed25519 离线签名；策略 `require_active_root=true` 时签发根钥必须为 active。接收端新增 `--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor` 与 `--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-signature` 两个参数：状态锚签名由根公钥策略配置验签，配置状态锚后必须提供策略状态；持久化策略状态序号低于锚地板、策略序号低于锚地板、或策略序号等于地板但策略摘要不同（地板分叉）均在写状态前失败关闭，策略序号高于地板允许推进。离线核验新增 `--policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor` 与 `--policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-signature` 及对应报告字段，回滚或分叉使 `valid=false` 退出码 1，参数依赖缺失或冲突退出码 2。未提供新参数时保持 v0.5.57/v0.5.58/v0.5.59/v0.5.60 兼容；服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
 v0.5.60 2026-12-28：部署级锚钉扎策略离线签名与持久化防回滚状态。新增签发 CLI `scripts/sign_monitor_alert_checkpoint_witness_set_policy_trust_bundle_trust_root_config_state_anchor_pin_policy.py`，生成带序列链（`pin_policy_sequence`、`previous_pin_policy_sha256`）、`require_active_root`、`anchor_min_sequence`、`anchor_expect_sha256` 的策略文档、根钥 Ed25519 签名与初始状态文件。接收端新增 `--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy` 及其 `-signature`、`-state` 三个参数：策略签名由根策略配置验签；策略中的 `require_active_root=true` 与全局严格开关做逻辑或，覆盖信任根配置签名、外部锚签名与策略签名三处；策略的锚序号/摘要钉扎取代同名原始参数，若同时显式传入原始钉扎参数则必须与策略完全一致，否则启动失败关闭；持久化状态拒绝低序号回滚、同序号分叉、跳号与前序策略摘要失配，跨进程锁 + 原子写入，状态转换成功后推进。离线核验新增 `--policy-trust-bundle-trust-root-state-anchor-pin-policy` 及其 `-signature`、`-state` 参数与对应报告字段，策略签名、状态转换或钉扎失败使 `valid=false` 退出码 1；参数冲突或依赖缺失退出码 2。无策略参数时保持 v0.5.57/v0.5.58/v0.5.59 兼容；服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
@@ -148,7 +150,7 @@ docker compose ps
 
 端点：`http://127.0.0.1:8001/mcp`。`MCP_HOST` / `MCP_PORT` 由服务自己读取，不依赖 FastMCP 的 `FASTMCP_*` 前缀。
 
-MCP 工具层支持可选的 `X-API-Key` 鉴权、限流与统一审计：`MCP_AUTH_REQUIRED=1` 时强制校验，默认 `0` 以兼容 Dify / 匿名内部调用（配置了 `API_KEYS` 时，带错误 key 仍会拒绝）；`MCP_RATE_LIMIT_PER_MINUTE` 默认 `0`（关闭）；`mcp` 容器同样挂载 `audit_data:/data`，调用会写入与 API 相同的审计文件，可通过 `/api/v1/audit/summary` 查看 `mcp:check` 等端点。即使开启 MCP 鉴权，仍建议不要直接暴露到公网：`docker-compose.prod.yml` 在 Caddy 层保留 `Authorization: Bearer <MCP_TOKEN>` 校验，公网远程接入还应配置 FastMCP 的 `transport_security` 允许域名。
+MCP 支持可选的 `X-API-Key` 鉴权、限流与统一审计：`MCP_AUTH_REQUIRED=1` 时在 HTTP 传输层（`/mcp` 握手前）与工具调用层统一强制校验，默认 `0` 以兼容 Dify / 匿名内部调用（配置了 `API_KEYS` 时，带错误 key 仍会拒绝）；`MCP_RATE_LIMIT_PER_MINUTE` 默认 `0`（关闭），生产 compose 设为 `60`；HTTP 请求体同样受 `MAX_REQUEST_BYTES` 限制。`mcp` 容器同样挂载 `audit_data:/data`，调用会写入与 API 相同的审计文件，可通过 `/api/v1/audit/summary` 查看 `mcp:check` 等端点。即使开启 MCP 鉴权，仍建议不要直接暴露到公网：`docker-compose.prod.yml` 在 Caddy 层保留 `Authorization: Bearer <MCP_TOKEN>` 校验，公网远程接入还应配置 FastMCP 的 `transport_security` 允许域名。
 
 ## 4. 镜像结构
 
@@ -162,8 +164,8 @@ MCP 工具层支持可选的 `X-API-Key` 鉴权、限流与统一审计：`MCP_A
 单独构建：
 
 ```bash
-docker build --target api -t ecommerce-compliance-mcp:0.5.44 .
-docker build --target mcp -t ecommerce-compliance-mcp:0.5.44-mcp .
+docker build --target api -t ecommerce-compliance-mcp:0.6.0 .
+docker build --target mcp -t ecommerce-compliance-mcp:0.6.0-mcp .
 ```
 
 ## 5. 自动冒烟测试
@@ -208,7 +210,16 @@ docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml ps
 ```
 
-这个文件只发布 Caddy 的 `80/443`，API 与 MCP 只在内部网络监听；Caddy 配置在 `deploy/Caddyfile.docker`，证书存在 `caddy_data` 卷。默认域名是 `api.localhost` / `mcp.localhost`，公网部署必须改成真实域名。MCP 请求需要 `Authorization: Bearer <MCP_TOKEN>`，否则 Caddy 返回 401；该头只用于网关校验，不会被 MCP 当作 `X-API-Key`。MCP 侧的 `MCP_AUTH_REQUIRED` 默认 `0`（仅影响工具层 `X-API-Key` 校验）。
+这个文件只发布 Caddy 的 `80/443`，API 与 MCP 只在内部网络监听；Caddy 配置在 `deploy/Caddyfile.docker`，证书存在 `caddy_data` 卷。默认域名是 `api.localhost` / `mcp.localhost`，公网部署必须改成真实域名。MCP 请求需要 `Authorization: Bearer <MCP_TOKEN>`，否则 Caddy 返回 401；该头只用于网关校验，不会被 MCP 当作 `X-API-Key`。
+
+`docker-compose.prod.yml` 在 v0.6.0 默认开启生产运行层：`APP_ENV=production`（启动期强校验，缺少 `API_KEY`/`API_KEYS`、审计路径或失败关闭/轮转配置会直接拒绝启动）、`AUDIT_FAIL_CLOSED=1`、`AUDIT_MAX_BYTES=10485760`、`MAX_REQUEST_BYTES=1048576`、`ACCESS_LOG_ENABLED=1`、`CORS_ALLOW_ORIGINS` 默认为空、`MCP_AUTH_REQUIRED=1`、`MCP_RATE_LIMIT_PER_MINUTE=60`；API 容器健康检查走 `/readyz`，审计退化时返回 503。生产验收可执行：
+
+```bash
+python scripts/prod_smoke.py --api-base https://$API_DOMAIN --mcp-base https://$MCP_DOMAIN \
+  --api-key "$API_KEY" --mcp-token "$MCP_TOKEN" --expect-version 0.6.0
+python scripts/load_test.py --url https://$API_DOMAIN/api/v1/ecommerce/compliance/check \
+  --api-key "$API_KEY" --concurrency 20 --requests 500 --max-p95-ms 500
+```
 
 ### 6.2 Prometheus 指标
 
@@ -218,7 +229,7 @@ API 暴露 `/metrics`，输出请求数、检测数、5xx 数、运行时长、�
 curl -H "X-API-Key: $API_KEY" http://127.0.0.1:18000/metrics
 ```
 
-设置 `API_KEY` 后该端点同样受 `X-API-Key` 保护；生产入口可用 `https://api.localhost/metrics`（本地内部 CA 需 `-k`）。指标是单进程内存计数，重启归零，适合直接接 Prometheus 或轻量巡检脚本。审计运行时状态也可通过 `GET /api/v1/audit/status`（多租户仅 admin）查看；`/healthz` 的 `audit.healthy=false` 会把 `status` 标为 `degraded`，API 容器 HEALTHCHECK 解析 `/healthz` 后会把容器标为 `unhealthy`（进程继续运行，诊断接口仍可用；修复审计路径/锚点写入后自动恢复）。生产建议在 `AUDIT_HMAC_KEY`/`AUDIT_ANCHOR_PATH` 就绪后开启 `AUDIT_FAIL_CLOSED=1`，并配置 Prometheus 对 `ecommerce_compliance_audit_healthy` 与 `ecommerce_compliance_audit_consecutive_failures` 告警。
+设置 `API_KEY` 后该端点同样受 `X-API-Key` 保护；生产入口可用 `https://api.localhost/metrics`（本地内部 CA 需 `-k`）。指标是单进程内存计数，重启归零，适合直接接 Prometheus 或轻量巡检脚本。v0.6.0 新增 `ecommerce_compliance_requests_in_flight` 与 `ecommerce_compliance_request_duration_seconds` 直方图（桶 0.005/0.01/0.025/0.05/0.1/0.25/0.5/1/2.5/5 秒，含 `_bucket`/`_sum`/`_count`）。审计运行时状态也可通过 `GET /api/v1/audit/status`（多租户仅 admin）查看；`/healthz` 的 `audit.healthy=false` 会把 `status` 标为 `degraded`，`/readyz` 返回 503，API 容器 HEALTHCHECK 走 `/readyz` 后会把容器标为 `unhealthy`（进程继续运行，诊断接口仍可用；修复审计路径/锚点写入后自动恢复）。生产建议在 `AUDIT_HMAC_KEY`/`AUDIT_ANCHOR_PATH` 就绪后开启 `AUDIT_FAIL_CLOSED=1`，并配置 Prometheus 对 `ecommerce_compliance_audit_healthy` 与 `ecommerce_compliance_audit_consecutive_failures` 告警。
 
 ## 7. 常用运维
 

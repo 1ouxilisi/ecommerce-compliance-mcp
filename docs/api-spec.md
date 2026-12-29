@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.5.62
+# 电商直播话术合规校验服务 · 接口契约 v0.6.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -10,6 +10,9 @@
 - 文本长度上限：5000 字符（`MAX_TEXT_LENGTH` 可配置，超出返回 1001）
 - 限流：单实例默认 10 次/分钟；启用多租户后按 `tenant` 计数，未启用时按客户端 IP；`RATE_LIMIT_PER_MINUTE` 全局调整，`API_KEYS[].rate_limit` 按租户覆盖，`0` 关闭
 - 鉴权：配置 `API_KEY` 或 `API_KEYS` 后需带请求头 `X-API-Key`，未配置不校验
+- 请求体上限：默认 `1048576` 字节（`MAX_REQUEST_BYTES` 可配置），超限返回 HTTP 413 / code `1007`
+- 通用响应头：`X-Request-ID`（客户端可透传合法 ID，否则服务生成）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`；`/api/*` 响应带 `Cache-Control: no-store`
+- 探针：`GET /healthz` 进程存活与依赖摘要；`GET /readyz` 仅在审计健康时返回 200 且 `status="ready"`，否则返回 503 且 `status="not_ready"`，供容器与负载均衡摘流
 
 请求体：
 
@@ -212,7 +215,7 @@
 - 审计日志为 JSONL（`AUDIT_LOG_PATH`），每次检测记录租户、`key_id`（sha256 前 8 位）、`transport`（`http` 或 `stdio`）、端点、风险等级、命中数、规则版本、耗时、文本摘要 `text_sha256`、哈希链字段 `seq`/`prev_hash`/`entry_hash` 等；**不记录原文与明文密钥**。可用 `X-Request-ID`（安全字符、≤64）关联请求
 - 追加与统计通过同目录 `.lock` 旁路锁文件做跨进程串行，API 与 MCP 共用卷时不会写出断链；未配置 `AUDIT_HMAC_KEY` 时用 SHA-256，配置后改用 HMAC-SHA256（API 与 MCP 必须使用同一密钥）
 - 轮转：设置 `AUDIT_MAX_BYTES`（默认 `0` 关闭）后，当前文件在写入前若将超过上限，则整体重命名为 `audit.jsonl.00000001`、`audit.jsonl.00000002`…（按序号升序）；下一条记录写入新的 `audit.jsonl` 并延续同一 `seq`/`prev_hash` 链。`summary` 会自动汇总全部归档段与当前文件（最近 `max_entries` 行）
-- MCP 工具调用复用同一审计文件：端点记为 `mcp:check` / `mcp:batch` / `mcp:rules`；未带有效 key 时租户记为 `mcp-anonymous`、角色 `anonymous`。`MCP_AUTH_REQUIRED=1` 时缺失或错误 `X-API-Key` 直接拒绝（审计 code 1004）；`MCP_RATE_LIMIT_PER_MINUTE` 启用后按 `mcp:tenant:<tenant>` 或 `mcp:ip:<client_ip>` 计数，超限拒绝（审计 code 1003）
+- MCP 工具调用复用同一审计文件：端点记为 `mcp:check` / `mcp:batch` / `mcp:rules`；未带有效 key 时租户记为 `mcp-anonymous`、角色 `anonymous`。`MCP_AUTH_REQUIRED=1` 时缺失或错误 `X-API-Key` 在 HTTP 传输层（含 `/mcp` 握手前）即返回 401，工具调用层同样拒绝（审计 code 1004）；`MCP_RATE_LIMIT_PER_MINUTE` 启用后按 `mcp:tenant:<tenant>` 或 `mcp:ip:<client_ip>` 计数，超限拒绝（审计 code 1003）
 
 响应示例：
 
@@ -1000,9 +1003,10 @@
 | 1004 | 401 | 未通过 `X-API-Key` 校验（仅启用鉴权时） |
 | 1005 | 403 | 无权限访问目标租户审计数据或 `/metrics`（仅 admin） |
 | 1006 | 503 | `AUDIT_FAIL_CLOSED=1` 时审计写入/锚点更新失败或审计未正确配置，拒绝返回检测成功结果 |
+| 1007 | 413 | 请求体超过 `MAX_REQUEST_BYTES` 上限（HTTP 层直接拒绝） |
 | 5000 | 500 | 服务内部错误 |
 
-业务错误统一返回 HTTP 200，调用方以 `code` 为准；鉴权、越权、限流与失败关闭拦截使用 401 / 403 / 429 / 503。
+业务错误统一返回 HTTP 200，调用方以 `code` 为准；鉴权、越权、限流、失败关闭与请求体超限拦截使用 401 / 403 / 429 / 503 / 413。
 
 错误响应统一结构：
 
@@ -1017,6 +1021,7 @@
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.6.0` 生产运行层硬化：新增 `RuntimeMiddleware`（请求 ID 注入与响应头、1MiB 可配置请求体上限 413/1007、安全响应头、API 响应 `Cache-Control: no-store`、结构化 JSON 访问日志、请求延迟直方图与 in-flight 指标）；新增 `/readyz` 就绪探针（审计退化返回 503）；`APP_ENV=production/prod` 启动期强校验生产必需配置；MCP `/mcp` HTTP 传输层统一校验 `X-API-Key`，覆盖握手前请求；`Dockerfile` 健康检查改走 `/readyz`；新增 `scripts/load_test.py` 与 `scripts/prod_smoke.py` 生产验收脚本。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.5.62` 策略状态外部签名锚新增序列链（`anchor_sequence` / `previous_anchor_sha256`）与持久化锚防回滚状态：接收端与离线核验新增 `--...pin-policy-state-anchor-state`，拒绝状态锚整体回放、同序号分叉、跳号、前序失配与地板回退；状态锚签发 CLI 支持链式签发与初始状态输出；未提供新参数时保持 v0.5.61 兼容，服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
 - `v0.5.61` 锚钉扎策略状态新增外部根钥签名锚：锚文档绑定 `min_pin_policy_sequence` 与 `pin_policy_sha256` 地板并带自哈希与根钥 Ed25519 签名；接收端与离线核验新增 `--...state-anchor-pin-policy-state-anchor` 及其 `...-signature`，拒绝策略状态回滚、策略序号低于地板与地板处分叉且不改写状态；新增状态锚签发 CLI；未提供新参数时保持 v0.5.57–v0.5.60 兼容，服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
 - `v0.5.60` 部署级锚钉扎策略离线签名与持久化防回滚状态：接收端与离线核验新增 `--...anchor-pin-policy` 及其 `-signature`、`-state`，新增策略签发 CLI；策略可强制严格 active 根钥、覆盖锚序号/摘要钉扎并拒绝原始参数冲突；持久化状态拒绝回滚、分叉、跳号与前序失配；报告与 `/healthz` 新增策略字段；未提供新参数时保持 v0.5.57/v0.5.58/v0.5.59 兼容，服务端接口、REST/MCP、归档、审计证据包与规则行为不变。

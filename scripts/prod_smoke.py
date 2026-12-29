@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""生产栈冒烟验收：TLS 入口、就绪探针、鉴权、检测接口、审计校验与 MCP 入口。"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import socket
+import ssl
+import sys
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+try:
+    from app import __version__ as DEFAULT_VERSION
+except Exception:  # pragma: no cover - 允许脱离仓库目录运行
+    DEFAULT_VERSION = "unknown"
+
+
+class _ResolveHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, *, connect_ip: str | None = None, **kwargs: Any) -> None:
+        super().__init__(host, port, **kwargs)
+        self._connect_ip = connect_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._connect_ip or self.host, self.port), self.timeout
+        )
+
+
+class _ResolveHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, *, connect_ip: str | None = None, **kwargs: Any) -> None:
+        super().__init__(host, port, **kwargs)
+        self._connect_ip = connect_ip
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection(
+            (self._connect_ip or self.host, self.port), self.timeout
+        )
+        if self._tunnel_host:
+            self.sock = raw_socket
+            self._tunnel()
+        self.sock = self._context.wrap_socket(raw_socket, server_hostname=self.host)
+
+
+def _request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 5.0,
+    connect_ip: str | None = None,
+    context: ssl.SSLContext | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    parts = urlsplit(url)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    request_headers = {"Connection": "close"}
+    if headers:
+        request_headers.update(headers)
+    if parts.scheme == "https":
+        conn: http.client.HTTPConnection = _ResolveHTTPSConnection(
+            host,
+            port,
+            connect_ip=connect_ip,
+            timeout=timeout,
+            context=context or ssl.create_default_context(),
+        )
+    else:
+        conn = _ResolveHTTPConnection(host, port, connect_ip=connect_ip, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=request_headers)
+        response = conn.getresponse()
+        payload = response.read()
+        response_headers = {key.lower(): value for key, value in response.getheaders()}
+        return response.status, response_headers, payload
+    finally:
+        conn.close()
+
+
+def _json_body(payload: bytes) -> Any:
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="电商合规服务生产栈冒烟验收")
+    parser.add_argument("--api-base", default="https://api.localhost")
+    parser.add_argument("--mcp-base", default="https://mcp.localhost")
+    parser.add_argument("--connect-ip", default="127.0.0.1")
+    parser.add_argument("--api-key", default=None)
+    parser.add_argument("--api-key-env", default="API_KEY")
+    parser.add_argument("--mcp-token", default=None)
+    parser.add_argument("--mcp-token-env", default="MCP_TOKEN")
+    parser.add_argument("--ca-cert", default=None)
+    parser.add_argument("--insecure", action="store_true")
+    parser.add_argument("--expect-version", default=DEFAULT_VERSION)
+    parser.add_argument("--timeout", type=float, default=5.0)
+    parser.add_argument("--skip-mcp", action="store_true")
+    parser.add_argument("--json-out", default=None)
+    args = parser.parse_args(argv)
+
+    api_key = args.api_key or os.getenv(args.api_key_env, "") or ""
+    mcp_token = args.mcp_token or os.getenv(args.mcp_token_env, "") or ""
+    if not api_key:
+        parser.error("API key is required via --api-key or API_KEY env")
+    if not args.skip_mcp and not mcp_token:
+        parser.error("MCP token is required via --mcp-token or MCP_TOKEN env")
+
+    context: ssl.SSLContext | None = None
+    if args.api_base.startswith("https://") or args.mcp_base.startswith("https://"):
+        context = ssl.create_default_context(cafile=args.ca_cert) if args.ca_cert else ssl.create_default_context()
+        if args.insecure:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, passed: bool, status: int | None = None, detail: str = "") -> None:
+        checks.append(
+            {"name": name, "passed": bool(passed), "http_status": status, "detail": detail[:240]}
+        )
+
+    def call(
+        base: str,
+        path: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        body = None
+        request_headers = dict(headers or {})
+        if payload is not None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/json")
+        return _request(
+            base.rstrip("/") + path,
+            method=method,
+            headers=request_headers,
+            body=body,
+            timeout=args.timeout,
+            connect_ip=args.connect_ip or None,
+            context=context,
+        )
+
+    status, _, raw = call(args.api_base, "/healthz")
+    health = _json_body(raw) or {}
+    audit = health.get("audit") if isinstance(health, dict) else None
+    add(
+        "healthz",
+        status == 200
+        and health.get("status") == "ok"
+        and health.get("service_version") == args.expect_version
+        and isinstance(audit, dict)
+        and audit.get("healthy") is True
+        and audit.get("fail_closed") is True,
+        status,
+        f"version={health.get('service_version')} audit_healthy={(audit or {}).get('healthy')}",
+    )
+
+    status, _, raw = call(args.api_base, "/readyz")
+    ready = _json_body(raw) or {}
+    add(
+        "readyz",
+        status == 200 and ready.get("status") == "ready" and ready.get("checks") == {"rules": "ok", "audit": "ok"},
+        status,
+        json.dumps(ready.get("checks") if isinstance(ready, dict) else None, ensure_ascii=False),
+    )
+
+    status, _, _ = call(args.api_base, "/docs")
+    add("docs_disabled", status == 404, status, "DOCS_ENABLED=0")
+
+    check_payload = {"text": "这款面霜七天根治皱纹，全网最低价，央视推荐"}
+    status, _, raw = call(
+        args.api_base, "/api/v1/ecommerce/compliance/check", method="POST", payload=check_payload
+    )
+    body = _json_body(raw) or {}
+    add("check_requires_api_key", status == 401 and body.get("code") == 1004, status, f"code={body.get('code')}")
+
+    auth_headers = {"X-API-Key": api_key}
+    status, response_headers, raw = call(
+        args.api_base,
+        "/api/v1/ecommerce/compliance/check",
+        method="POST",
+        headers=auth_headers,
+        payload=check_payload,
+    )
+    body = _json_body(raw) or {}
+    data = body.get("data") if isinstance(body, dict) else None
+    add(
+        "check_authenticated",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(data, dict)
+        and data.get("risk_level") == "high"
+        and bool(response_headers.get("x-request-id")),
+        status,
+        f"risk={((data or {}).get('risk_level'))} request_id_header={bool(response_headers.get('x-request-id'))}",
+    )
+
+    status, _, raw = call(args.api_base, "/metrics")
+    add("metrics_requires_api_key", status == 401, status, "")
+    status, _, raw = call(args.api_base, "/metrics", headers=auth_headers)
+    add(
+        "metrics_authenticated",
+        status == 200 and b"ecommerce_compliance_request_duration_seconds" in raw,
+        status,
+        "",
+    )
+
+    status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
+    body = _json_body(raw) or {}
+    verify_data = body.get("data") if isinstance(body, dict) else None
+    add(
+        "audit_chain_verify",
+        status == 200 and body.get("code") == 0 and isinstance(verify_data, dict) and verify_data.get("valid") is True,
+        status,
+        f"valid={(verify_data or {}).get('valid')}",
+    )
+
+    if not args.skip_mcp:
+        mcp_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "prod-smoke", "version": "1.0"},
+            },
+        }
+        mcp_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        status, _, raw = call(
+            args.mcp_base, "/mcp", method="POST", headers=mcp_headers, payload=mcp_payload
+        )
+        add("mcp_requires_bearer", status == 401, status, "")
+
+        status, _, raw = call(
+            args.mcp_base,
+            "/mcp",
+            method="POST",
+            headers={**mcp_headers, "Authorization": f"Bearer {mcp_token}"},
+            payload=mcp_payload,
+        )
+        body = _json_body(raw) or {}
+        error = body.get("error") if isinstance(body, dict) else None
+        add(
+            "mcp_requires_api_key",
+            status == 401 and isinstance(error, dict) and error.get("code") == -32001,
+            status,
+            f"code={error.get('code') if isinstance(error, dict) else None}",
+        )
+
+        status, _, raw = call(
+            args.mcp_base,
+            "/mcp",
+            method="POST",
+            headers={**mcp_headers, "Authorization": f"Bearer {mcp_token}", "X-API-Key": api_key},
+            payload=mcp_payload,
+        )
+        text = raw.decode("utf-8", "replace")
+        add(
+            "mcp_initialize",
+            status == 200 and ("serverInfo" in text or "protocolVersion" in text),
+            status,
+            f"bytes={len(raw)}",
+        )
+
+    summary = {
+        "api_base": args.api_base,
+        "mcp_base": args.mcp_base,
+        "expect_version": args.expect_version,
+        "passed": all(item["passed"] for item in checks),
+        "checks": checks,
+    }
+    output = json.dumps(summary, ensure_ascii=False, indent=2)
+    if args.json_out:
+        Path(args.json_out).write_text(output + "\n", encoding="utf-8")
+    print(output)
+    return 0 if summary["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

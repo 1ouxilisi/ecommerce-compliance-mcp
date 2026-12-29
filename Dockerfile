@@ -3,7 +3,7 @@
 ARG PYTHON_VERSION=3.12
 FROM python:${PYTHON_VERSION}-slim AS base
 
-ARG APP_VERSION=0.5.62
+ARG APP_VERSION=0.6.0
 LABEL org.opencontainers.image.title="ecommerce-compliance-mcp" \
       org.opencontainers.image.description="电商直播话术合规校验 REST API 与 MCP 服务" \
       org.opencontainers.image.version="${APP_VERSION}" \
@@ -39,7 +39,7 @@ FROM base AS api
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["python", "-c", "import json, sys, urllib.request; data = json.loads(urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()); sys.exit(0 if data.get('status') == 'ok' else 1)"]
+    CMD ["python", "-c", "import json, sys, urllib.request; data = json.loads(urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2).read()); sys.exit(0 if data.get('status') == 'ready' else 1)"]
 
 # 容器只把端口发布到宿主机回环地址，信任宿主反向代理传来的 X-Forwarded-For
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
