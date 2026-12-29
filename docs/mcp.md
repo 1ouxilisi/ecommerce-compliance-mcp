@@ -111,6 +111,8 @@ MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8001 python -m app.mcp
 
 `MCP_HOST` / `MCP_PORT` 由 `app/mcp_server.py` 显式读取并覆盖 FastMCP 设置，因此不要求调用方再设置 `FASTMCP_*`。如果反代使用域名访问，需要额外配置 FastMCP 的 `transport_security` 允许该 Host，否则会被 DNS rebinding 保护拒绝。
 
+v0.7.0 起 streamable-http 模式额外暴露无鉴权的健康探针：`GET /healthz` 返回 `status`（`ok`/`degraded`）、规则与审计 `checks` 以及审计概要；`GET /readyz` 在规则与审计均健康时返回 200/`ready`，否则返回 503/`not_ready`。MCP 容器 `HEALTHCHECK` 使用 `/readyz`；`/mcp` 仍按 `MCP_AUTH_REQUIRED` / `X-API-Key` 强制鉴权。Uvicorn 默认关闭 `Server` 头，并发 200、keep-alive 5s、优雅关闭 30s，可用 `SERVER_LIMIT_CONCURRENCY`、`SERVER_KEEPALIVE_TIMEOUT`、`SERVER_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖。
+
 Docker 方式：
 
 ```bash

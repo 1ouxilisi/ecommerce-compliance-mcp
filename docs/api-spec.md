@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.6.0
+# 电商直播话术合规校验服务 · 接口契约 v0.7.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -13,6 +13,7 @@
 - 请求体上限：默认 `1048576` 字节（`MAX_REQUEST_BYTES` 可配置），超限返回 HTTP 413 / code `1007`
 - 通用响应头：`X-Request-ID`（客户端可透传合法 ID，否则服务生成）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`；`/api/*` 响应带 `Cache-Control: no-store`
 - 探针：`GET /healthz` 进程存活与依赖摘要；`GET /readyz` 仅在审计健康时返回 200 且 `status="ready"`，否则返回 503 且 `status="not_ready"`，供容器与负载均衡摘流
+- 指标：`GET /metrics` 暴露请求总数、5xx 错误、按状态码响应计数 `ecommerce_compliance_http_responses_total{status}`、in-flight、延迟直方图与审计状态指标；鉴权规则与 `/metrics` 原有约定一致
 
 请求体：
 
@@ -1021,6 +1022,7 @@
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.7.0` 生产观测与入口加固：`/metrics` 新增 `ecommerce_compliance_http_responses_total{status}` 按状态码 HTTP 响应计数；MCP HTTP 传输新增无鉴权 `/healthz`、`/readyz` 探针（返回规则与审计检查结果，未就绪返回 503），MCP 容器健康检查改走 `/readyz`；API/MCP Uvicorn 关闭默认 `Server` 头，API 关闭重复访问日志，限制并发 200、keep-alive 5s 与优雅关闭 30s（MCP 支持 `SERVER_LIMIT_CONCURRENCY`/`SERVER_KEEPALIVE_TIMEOUT`/`SERVER_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖）；Caddy 入口增加 2MB 请求体上限、读头 10s/空闲 2m 与后端连接超时；新增 GitHub Actions CI 与版本一致性测试。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.6.0` 生产运行层硬化：新增 `RuntimeMiddleware`（请求 ID 注入与响应头、1MiB 可配置请求体上限 413/1007、安全响应头、API 响应 `Cache-Control: no-store`、结构化 JSON 访问日志、请求延迟直方图与 in-flight 指标）；新增 `/readyz` 就绪探针（审计退化返回 503）；`APP_ENV=production/prod` 启动期强校验生产必需配置；MCP `/mcp` HTTP 传输层统一校验 `X-API-Key`，覆盖握手前请求；`Dockerfile` 健康检查改走 `/readyz`；新增 `scripts/load_test.py` 与 `scripts/prod_smoke.py` 生产验收脚本。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.5.62` 策略状态外部签名锚新增序列链（`anchor_sequence` / `previous_anchor_sha256`）与持久化锚防回滚状态：接收端与离线核验新增 `--...pin-policy-state-anchor-state`，拒绝状态锚整体回放、同序号分叉、跳号、前序失配与地板回退；状态锚签发 CLI 支持链式签发与初始状态输出；未提供新参数时保持 v0.5.61 兼容，服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
 - `v0.5.61` 锚钉扎策略状态新增外部根钥签名锚：锚文档绑定 `min_pin_policy_sequence` 与 `pin_policy_sha256` 地板并带自哈希与根钥 Ed25519 签名；接收端与离线核验新增 `--...state-anchor-pin-policy-state-anchor` 及其 `...-signature`，拒绝策略状态回滚、策略序号低于地板与地板处分叉且不改写状态；新增状态锚签发 CLI；未提供新参数时保持 v0.5.57–v0.5.60 兼容，服务端接口、REST/MCP、归档、审计证据包与规则行为不变。

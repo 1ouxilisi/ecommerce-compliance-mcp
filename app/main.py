@@ -273,6 +273,12 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_http_requests_total Total HTTP requests.",
         "# TYPE ecommerce_compliance_http_requests_total counter",
         f"ecommerce_compliance_http_requests_total {int(snapshot['requests_total'])}",
+        "# HELP ecommerce_compliance_http_responses_total Total HTTP responses by status code.",
+        "# TYPE ecommerce_compliance_http_responses_total counter",
+        *[
+            f'ecommerce_compliance_http_responses_total{{status="{status}"}} {count}'
+            for status, count in snapshot["status_counts"].items()
+        ],
         "# HELP ecommerce_compliance_http_errors_total Total HTTP 5xx responses.",
         "# TYPE ecommerce_compliance_http_errors_total counter",
         f"ecommerce_compliance_http_errors_total {int(snapshot['errors_total'])}",

@@ -18,6 +18,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from . import __version__
 from .audit import AuditLog, hash_texts, sanitize_request_id, utc_now
 from .auth import ApiKeyStore
 from .engine import ComplianceEngine, load_rules
@@ -441,8 +442,44 @@ def _apply_http_env() -> None:
     mcp.settings.port = port
 
 
+async def _send_json_response(send: Send, status: int, payload: dict[str, Any]) -> None:
+    body = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                (b"x-content-type-options", b"nosniff"),
+                (b"cache-control", b"no-store"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+def _mcp_probe_payload() -> tuple[dict[str, str], dict[str, Any]]:
+    checks = {"rules": "ok", "audit": "ok"}
+    try:
+        get_engine()
+    except Exception as exc:  # noqa: BLE001 - 探针只暴露状态，不泄露内部异常细节
+        logger.warning("mcp readiness probe: rules unavailable (%s)", type(exc).__name__)
+        checks["rules"] = "failed"
+    audit = _get_audit()
+    audit_health = audit.health()
+    if not bool(audit_health.get("healthy")):
+        checks["audit"] = "failed"
+    return checks, {
+        "enabled": bool(audit_health.get("enabled")),
+        "configured": bool(audit_health.get("configured")),
+        "healthy": bool(audit_health.get("healthy")),
+        "fail_closed": bool(audit_health.get("fail_closed")),
+    }
+
+
 class _McpHttpAuthMiddleware:
-    """在 HTTP 传输层统一校验 X-API-Key，覆盖握手与工具调用前的所有 /mcp 请求。"""
+    """MCP HTTP 传输层：提供无鉴权健康探针，并对 /mcp 统一校验 X-API-Key。"""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -452,6 +489,33 @@ class _McpHttpAuthMiddleware:
             await self.app(scope, receive, send)
             return
         path = str(scope.get("path", ""))
+        method = str(scope.get("method", "GET")).upper()
+        if method == "GET" and path in ("/healthz", "/readyz"):
+            checks, audit_summary = _mcp_probe_payload()
+            ready = all(value == "ok" for value in checks.values())
+            if path == "/healthz":
+                await _send_json_response(
+                    send,
+                    200,
+                    {
+                        "status": "ok" if ready else "degraded",
+                        "service_version": __version__,
+                        "transport": "streamable-http",
+                        "checks": checks,
+                        "audit": audit_summary,
+                    },
+                )
+            else:
+                await _send_json_response(
+                    send,
+                    200 if ready else 503,
+                    {
+                        "status": "ready" if ready else "not_ready",
+                        "service_version": __version__,
+                        "checks": checks,
+                    },
+                )
+            return
         mcp_path = mcp.settings.streamable_http_path.rstrip("/") or "/mcp"
         if path != mcp_path and not path.startswith(mcp_path + "/"):
             await self.app(scope, receive, send)
@@ -470,27 +534,15 @@ class _McpHttpAuthMiddleware:
         if not unauthorized:
             await self.app(scope, receive, send)
             return
-        payload = json.dumps(
+        await _send_json_response(
+            send,
+            401,
             {
                 "jsonrpc": "2.0",
                 "error": {"code": -32001, "message": "unauthorized: invalid or missing X-API-Key"},
                 "id": None,
             },
-            ensure_ascii=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 401,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(payload)).encode("ascii")),
-                    (b"x-content-type-options", b"nosniff"),
-                ],
-            }
         )
-        await send({"type": "http.response.body", "body": payload})
 
 
 def main() -> None:
@@ -507,6 +559,12 @@ def main() -> None:
             host=mcp.settings.host,
             port=mcp.settings.port,
             log_level=mcp.settings.log_level.lower(),
+            server_header=False,
+            proxy_headers=True,
+            forwarded_allow_ips="*",
+            limit_concurrency=_env_int("SERVER_LIMIT_CONCURRENCY", 200),
+            timeout_keep_alive=_env_int("SERVER_KEEPALIVE_TIMEOUT", 5),
+            timeout_graceful_shutdown=_env_int("SERVER_GRACEFUL_SHUTDOWN_TIMEOUT", 30),
         )
         return
     mcp.run(transport=transport)  # type: ignore[arg-type]

@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.6.0",
+            "APP_VERSION=0.7.0",
             "-t",
             image,
             ".",
@@ -260,13 +260,15 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.6.0", "版本 0.6.0")
+        assert_true(health["service_version"] == "0.7.0", "版本 0.7.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
             health["audit"]["enabled"] is True and health["audit"]["healthy"] is True,
             "healthz 审计状态健康",
         )
+        with urllib.request.urlopen(f"{base}/healthz", timeout=10) as response:
+            assert_true("Server" not in response.headers, "API 关闭默认 Server 头")
 
         status, body = post_json(
             f"{base}/api/v1/ecommerce/compliance/check",
@@ -343,6 +345,10 @@ def main() -> int:
         assert_true(
             "ecommerce_compliance_audit_records_written_total 2" in metrics_text,
             "/metrics 暴露审计写入计数",
+        )
+        assert_true(
+            'ecommerce_compliance_http_responses_total{status="200"}' in metrics_text,
+            "/metrics 按状态码暴露 HTTP 响应计数",
         )
         assert_true(
             "ecommerce_compliance_audit_healthy 1" in metrics_text
@@ -1066,8 +1072,15 @@ def main() -> int:
             print("\n[4/4] 启动 MCP 容器")
             mcp_port = free_port()
             start_mcp(docker, mcp_port)
-            wait_tcp("127.0.0.1", mcp_port, timeout=60)
-            assert_true(True, f"MCP 端口 {mcp_port} 已监听")
+            mcp_base = f"http://127.0.0.1:{mcp_port}"
+            mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
+            assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
+            assert_true(mcp_ready["service_version"] == "0.7.0", "MCP 版本 0.7.0")
+            mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
+            assert_true(
+                mcp_health["status"] == "ok" and mcp_health["checks"] == {"rules": "ok", "audit": "ok"},
+                "MCP /healthz 规则与审计检查通过",
+            )
         else:
             print("\n[3/4] 跳过 MCP")
             print("[4/4] 跳过 MCP")

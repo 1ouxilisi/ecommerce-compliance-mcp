@@ -1,4 +1,4 @@
-"""v0.6.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
+"""v0.7.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
 
 from __future__ import annotations
 
@@ -104,6 +104,20 @@ def test_metrics_expose_latency_histogram() -> None:
         assert 'ecommerce_compliance_request_duration_seconds_bucket{le="+Inf"}' in metrics
         assert "ecommerce_compliance_request_duration_seconds_sum" in metrics
         assert "ecommerce_compliance_request_duration_seconds_count" in metrics
+
+
+def test_metrics_expose_http_responses_by_status() -> None:
+    with TestClient(app) as client:
+        assert client.post(CHECK_URL, json={"text": "正常描述"}).status_code == 200
+        assert client.get("/does-not-exist").status_code == 404
+        metrics = client.get("/metrics").text
+        assert "ecommerce_compliance_http_responses_total" in metrics
+        assert re.search(
+            r'ecommerce_compliance_http_responses_total\{status="200"\} [1-9]\d*', metrics
+        )
+        assert re.search(
+            r'ecommerce_compliance_http_responses_total\{status="404"\} [1-9]\d*', metrics
+        )
 
 
 def test_cors_origins_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -227,6 +241,87 @@ def test_mcp_http_auth_middleware(monkeypatch: pytest.MonkeyPatch) -> None:
             assert ok.json() == {"ok": True}
     finally:
         mcp_server._reset_runtime_state()
+
+
+def test_mcp_http_health_and_readyz(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def dummy_app(scope, receive, send):  # type: ignore[no-untyped-def]
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+    mcp_server._reset_runtime_state()
+    monkeypatch.setenv("API_KEY", "test-key")
+    monkeypatch.setenv("MCP_AUTH_REQUIRED", "1")
+    try:
+        wrapped = mcp_server._McpHttpAuthMiddleware(dummy_app)
+        with TestClient(wrapped) as client:
+            health = client.get("/healthz")
+            assert health.status_code == 200
+            body = health.json()
+            assert body["status"] == "ok"
+            assert body["transport"] == "streamable-http"
+            assert body["checks"] == {"rules": "ok", "audit": "ok"}
+            assert health.headers["x-content-type-options"] == "nosniff"
+            assert health.headers["cache-control"] == "no-store"
+
+            ready = client.get("/readyz")
+            assert ready.status_code == 200
+            assert ready.json()["status"] == "ready"
+
+            monkeypatch.setattr(
+                mcp_server,
+                "_get_audit",
+                lambda: SimpleNamespace(
+                    health=lambda: {
+                        "enabled": True,
+                        "configured": True,
+                        "healthy": False,
+                        "fail_closed": True,
+                    }
+                ),
+            )
+            degraded = client.get("/healthz")
+            assert degraded.status_code == 200
+            assert degraded.json()["status"] == "degraded"
+            assert degraded.json()["audit"]["healthy"] is False
+            not_ready = client.get("/readyz")
+            assert not_ready.status_code == 503
+            assert not_ready.json()["status"] == "not_ready"
+            assert not_ready.json()["checks"]["audit"] == "failed"
+
+            # 探针不要求 X-API-Key，但 /mcp 仍强制鉴权
+            assert client.post("/mcp", json={}).status_code == 401
+    finally:
+        mcp_server._reset_runtime_state()
+
+
+def test_version_and_container_artifact_consistency() -> None:
+    from app import __version__
+
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    assert f"ARG APP_VERSION={__version__}" in dockerfile
+    assert "127.0.0.1:8001/readyz" in dockerfile
+    assert "--no-server-header" in dockerfile
+    assert "--no-access-log" in dockerfile
+    for compose_name in ("docker-compose.yml", "docker-compose.prod.yml"):
+        compose = (root / compose_name).read_text(encoding="utf-8")
+        assert f'APP_VERSION: "{__version__}"' in compose
+        assert f"image: ecommerce-compliance-mcp:{__version__}" in compose
+        assert f"image: ecommerce-compliance-mcp:{__version__}-mcp" in compose
 
 
 def test_load_test_percentile() -> None:

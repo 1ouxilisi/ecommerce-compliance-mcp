@@ -1,15 +1,34 @@
 # Docker 生产入口：由 docker-compose.prod.yml 挂载。
 # 在 .env 中设置 API_DOMAIN / MCP_DOMAIN；域名解析到本机后 Caddy 自动申请 TLS。
 # 两个域名不要相同；本地调试默认 api.localhost / mcp.localhost（Caddy 内部 CA）。
+{
+	servers {
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
 
 {$API_DOMAIN:api.localhost} {
 	encode gzip zstd
+
+	# 入口层先拒绝超大请求体，应用层仍有 1MiB 精细限制（返回 JSON 413/1007）
+	request_body {
+		max_size 2MB
+	}
 
 	# 生产入口不暴露交互式接口文档（应用侧同时支持 DOCS_ENABLED=0 关闭）
 	@apidocs path /docs /docs/* /redoc /redoc/* /openapi.json
 	respond @apidocs 404
 
-	reverse_proxy api:8000
+	reverse_proxy api:8000 {
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 60s
+			keepalive 30s
+		}
+	}
 
 	header {
 		X-Content-Type-Options nosniff
@@ -24,12 +43,22 @@
 }
 
 {$MCP_DOMAIN:mcp.localhost} {
+	request_body {
+		max_size 2MB
+	}
+
 	@unauthorized {
 		not header Authorization "Bearer {$MCP_TOKEN}"
 	}
 	respond @unauthorized "unauthorized" 401
 
-	reverse_proxy mcp:8001
+	reverse_proxy mcp:8001 {
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 60s
+			keepalive 30s
+		}
+	}
 
 	header {
 		X-Content-Type-Options nosniff

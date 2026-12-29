@@ -21,6 +21,7 @@ class Metrics:
     duration_buckets: list[int] = field(
         default_factory=lambda: [0 for _ in DURATION_BUCKETS]
     )
+    status_counts: dict[int, int] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def begin_request(self, *, is_check: bool = False) -> None:
@@ -39,7 +40,9 @@ class Metrics:
             for index, bound in enumerate(DURATION_BUCKETS):
                 if duration <= bound:
                     self.duration_buckets[index] += 1
-            if status_code >= 500:
+            status = int(status_code)
+            self.status_counts[status] = self.status_counts.get(status, 0) + 1
+            if status >= 500:
                 self.errors_total += 1
 
     def record_request(self, *, is_check: bool = False) -> None:
@@ -60,5 +63,6 @@ class Metrics:
                 "duration_count": self.duration_count,
                 "duration_sum": self.duration_sum,
                 "duration_buckets": list(self.duration_buckets),
+                "status_counts": dict(sorted(self.status_counts.items())),
                 "uptime_seconds": max(0.0, time.monotonic() - self.started_at),
             }
