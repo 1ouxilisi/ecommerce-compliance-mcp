@@ -134,6 +134,8 @@ def _validate_production_config() -> None:
             errors.append("AUDIT_FAIL_CLOSED must be 1")
         if audit.max_bytes <= 0:
             errors.append("AUDIT_MAX_BYTES must be greater than 0")
+        if audit.min_free_bytes <= 0:
+            errors.append("AUDIT_MIN_FREE_BYTES must be greater than 0")
         if not audit.verify_on_start:
             errors.append("AUDIT_VERIFY_ON_START must be 1")
         if audit.last_error:
@@ -152,6 +154,7 @@ def _initialize_runtime() -> None:
     _get_store()
     audit = _get_audit()
     audit.run_startup_verification()
+    audit.run_startup_storage_check()
     _get_limiters()
     _validate_production_config()
 

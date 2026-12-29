@@ -1,4 +1,4 @@
-"""v0.11.0 同租户多密钥重叠轮换与密钥过期（expires_at）测试。"""
+"""v0.12.0 同租户多密钥重叠轮换与密钥过期（expires_at）测试。"""
 
 from __future__ import annotations
 
@@ -622,6 +622,7 @@ def test_production_config_rejects_store_with_only_expired_keys(
             enabled=True,
             fail_closed=True,
             max_bytes=1024,
+            min_free_bytes=67108864,
             last_error=None,
         ),
         max_request_bytes=1024,

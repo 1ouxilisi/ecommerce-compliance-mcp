@@ -1,0 +1,96 @@
+{
+  "version": "0.12.0",
+  "passed": true,
+  "checks": [
+    {
+      "name": "production_stack_v0_12_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.12.0 mcp_image=ecommerce-compliance-mcp:0.12.0-mcp"
+    },
+    {
+      "name": "api_disk_status_default",
+      "passed": true,
+      "detail": "min_free_bytes=67108864 disk_free_bytes=864279232512 disk_low=False startup_checked=True startup_free=864280068096 startup_low=False"
+    },
+    {
+      "name": "api_disk_startup_snapshot_stable",
+      "passed": true,
+      "detail": "snapshot_stable=True"
+    },
+    {
+      "name": "metrics_audit_disk_gauges",
+      "passed": true,
+      "detail": "free=864279228416.0 min=67108864.0 low=0.0"
+    },
+    {
+      "name": "healthz_readyz_contract_preserved",
+      "passed": true,
+      "detail": "mcp_status=200 api_ready=200"
+    },
+    {
+      "name": "container_logs_storage_check_passed",
+      "passed": true,
+      "detail": "api_storage=1 mcp_storage=1"
+    },
+    {
+      "name": "startup_low_disk_api_refuses_start",
+      "passed": true,
+      "detail": "exit=3 err=audit storage free bytes 864279093248 below minimum reserve 999999999999999"
+    },
+    {
+      "name": "startup_low_disk_mcp_refuses_start",
+      "passed": true,
+      "detail": "exit=1 err=audit storage free bytes 864279089152 below minimum reserve 999999999999999"
+    },
+    {
+      "name": "production_rejects_zero_reserve_api",
+      "passed": true,
+      "detail": "exit=3 err=invalid production configuration: AUDIT_MIN_FREE_BYTES must be greater than 0"
+    },
+    {
+      "name": "production_rejects_zero_reserve_mcp",
+      "passed": true,
+      "detail": "exit=1 err=invalid production MCP configuration: AUDIT_MIN_FREE_BYTES must be greater than 0"
+    },
+    {
+      "name": "runtime_tmpfs_container_ready",
+      "passed": true,
+      "detail": "startup_free=4194304 min=1000000"
+    },
+    {
+      "name": "runtime_initial_write_ok",
+      "passed": true,
+      "detail": "http=200 records=1"
+    },
+    {
+      "name": "runtime_low_disk_blocks_write",
+      "passed": true,
+      "detail": "http=503 df=tmpfs            4194304 3305472    888832  79% /data err=audit storage free bytes 888832 below minimum reserve 1000000 plus record 601 bytes"
+    },
+    {
+      "name": "runtime_low_disk_health_and_metrics_degrade",
+      "passed": true,
+      "detail": "health=degraded ready=503 low=1.0"
+    },
+    {
+      "name": "runtime_low_disk_recovers",
+      "passed": true,
+      "detail": "http=200 records=2 write_failures=1 consecutive=0 verify=1/2"
+    },
+    {
+      "name": "runtime_low_disk_logged",
+      "passed": true,
+      "detail": "refused_logged=True"
+    },
+    {
+      "name": "temp_container_cleaned",
+      "passed": true,
+      "detail": "remaining=none"
+    },
+    {
+      "name": "real_audit_log_untouched_and_prod_healthy",
+      "passed": true,
+      "detail": "sha256_prefix=71d90988e4d0f267 prod_healthy=True prod_disk_low=False"
+    }
+  ]
+}

@@ -391,7 +391,7 @@ def test_receiver_signed_trust_config_startup_health_and_fail_closed(
         )
         status, health = app.health()
         assert status == 200
-        assert health["service_version"] == "0.11.0"
+        assert health["service_version"] == "0.12.0"
         assert health["witness_set_policy_trust_bundle_valid"] is True
         assert (
             health["witness_set_policy_trust_bundle_trust_config_signed"] is True

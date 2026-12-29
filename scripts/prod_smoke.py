@@ -265,6 +265,15 @@ def main(argv: list[str] | None = None) -> int:
         status,
         "auth_healthy=1 store_errors=0 audit_startup_verify=1/1",
     )
+    add(
+        "metrics_audit_disk_guard",
+        status == 200
+        and b"ecommerce_compliance_audit_disk_free_bytes " in raw
+        and b"ecommerce_compliance_audit_disk_min_free_bytes " in raw
+        and b"ecommerce_compliance_audit_disk_low 0" in raw,
+        status,
+        "disk_free_bytes/metrics present disk_low=0",
+    )
 
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
     body = _json_body(raw) or {}
@@ -296,6 +305,25 @@ def main(argv: list[str] | None = None) -> int:
         f"valid={(audit_status or {}).get('startup_verify_valid')} "
         f"checked_lines={(audit_status or {}).get('startup_verify_checked_lines')} "
         f"segments={(audit_status or {}).get('startup_verify_segments')}",
+    )
+    add(
+        "audit_disk_guard",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(audit_status, dict)
+        and int(audit_status.get("min_free_bytes", 0)) > 0
+        and isinstance(audit_status.get("disk_free_bytes"), int)
+        and int(audit_status["disk_free_bytes"]) >= int(audit_status["min_free_bytes"])
+        and audit_status.get("disk_low") is False
+        and audit_status.get("startup_disk_checked") is True
+        and isinstance(audit_status.get("startup_disk_free_bytes"), int)
+        and audit_status.get("startup_disk_low") is False,
+        status,
+        f"min_free_bytes={(audit_status or {}).get('min_free_bytes')} "
+        f"disk_free_bytes={(audit_status or {}).get('disk_free_bytes')} "
+        f"disk_low={(audit_status or {}).get('disk_low')} "
+        f"startup_disk_checked={(audit_status or {}).get('startup_disk_checked')} "
+        f"startup_disk_low={(audit_status or {}).get('startup_disk_low')}",
     )
 
     if not args.skip_mcp:

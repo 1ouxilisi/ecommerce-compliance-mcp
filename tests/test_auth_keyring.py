@@ -1,4 +1,4 @@
-"""v0.11.0 API Key 文件热重载：配置解析、原子轮换、失败关闭与 API/MCP 接入。"""
+"""v0.12.0 API Key 文件热重载：配置解析、原子轮换、失败关闭与 API/MCP 接入。"""
 
 from __future__ import annotations
 
@@ -439,6 +439,7 @@ def test_production_config_rejects_unhealthy_auth_store() -> None:
             enabled=True,
             fail_closed=True,
             max_bytes=1024,
+            min_free_bytes=67108864,
             last_error=None,
         ),
         max_request_bytes=1024,

@@ -129,6 +129,7 @@ async def lifespan(app: FastAPI):
     )
     app.state.audit = AuditLog(os.getenv("AUDIT_LOG_PATH", "").strip())
     app.state.audit.run_startup_verification()
+    app.state.audit.run_startup_storage_check()
     app.state.metrics = Metrics()
     if app.state.app_env in ("production", "prod"):
         config_errors = production_config_errors(
@@ -143,7 +144,8 @@ async def lifespan(app: FastAPI):
         "service started: version=%s app_env=%s rules=%s groups=%d keywords=%d "
         "auth_enabled=%s auth_source=%s auth_keys=%d auth_active=%d auth_expired=%d "
         "audit_enabled=%s "
-        "audit_fail_closed=%s audit_verify_on_start=%s docs_enabled=%s max_request_bytes=%d "
+        "audit_fail_closed=%s audit_verify_on_start=%s audit_min_free_bytes=%d "
+        "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
         __version__,
         app.state.app_env,
@@ -158,6 +160,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.enabled,
         app.state.audit.fail_closed,
         app.state.audit.verify_on_start,
+        app.state.audit.min_free_bytes,
         app.state.docs_enabled,
         app.state.max_request_bytes,
         len(getattr(app.state, "cors_origins", [])),
@@ -368,6 +371,12 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "startup_verify_enabled": False,
         "startup_verify_performed": False,
         "startup_verify_valid": None,
+        "min_free_bytes": 0,
+        "disk_free_bytes": None,
+        "disk_low": False,
+        "startup_disk_checked": False,
+        "startup_disk_free_bytes": None,
+        "startup_disk_low": None,
         "records_written": 0,
         "write_failures": 0,
         "anchor_writes": 0,
@@ -453,6 +462,15 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_startup_verify_valid Whether the startup audit chain verification ran and passed (1) or not (0).",
         "# TYPE ecommerce_compliance_audit_startup_verify_valid gauge",
         f"ecommerce_compliance_audit_startup_verify_valid {int(bool(audit_status.get('startup_verify_valid', False)))}",
+        "# HELP ecommerce_compliance_audit_disk_free_bytes Audit directory filesystem free bytes.",
+        "# TYPE ecommerce_compliance_audit_disk_free_bytes gauge",
+        f"ecommerce_compliance_audit_disk_free_bytes {int(audit_status.get('disk_free_bytes') or 0)}",
+        "# HELP ecommerce_compliance_audit_disk_min_free_bytes Configured minimum free bytes reserve for audit storage.",
+        "# TYPE ecommerce_compliance_audit_disk_min_free_bytes gauge",
+        f"ecommerce_compliance_audit_disk_min_free_bytes {int(audit_status.get('min_free_bytes', 0))}",
+        "# HELP ecommerce_compliance_audit_disk_low Whether audit storage free bytes are below the configured reserve.",
+        "# TYPE ecommerce_compliance_audit_disk_low gauge",
+        f"ecommerce_compliance_audit_disk_low {int(bool(audit_status.get('disk_low', False)))}",
         "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
         "# TYPE ecommerce_compliance_audit_records_written_total counter",
         f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",

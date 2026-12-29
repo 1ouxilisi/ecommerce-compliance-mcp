@@ -13,6 +13,8 @@ manifest 暴露公钥与 `key_id`，离线验签只需公钥即可验证，无�
 `status()` 暴露进程内审计运行时计数与健康状态；配置 `AUDIT_FAIL_CLOSED=1` 后，审计写入或锚点更新失败时调用方应拒绝返回检测成功结果。
 可选配置 Ed25519 签名的吊销列表（`AUDIT_SIGNING_REVOCATION_LIST_PATH` + `AUDIT_SIGNING_REVOCATION_PUBLIC_KEY` / `_PATH`）后，
 运行期按文件 stat 变更热加载并校验签发方签名、`crl_version` 单调递增、同版本内容一致与 `next_update` 未过期；失败关闭且保留上次有效状态。
+可选配置 `AUDIT_MIN_FREE_BYTES`（默认 64 MiB，0 关闭）后，启动期剩余空间低于阈值拒绝启动，
+运行期每次追加前校验“剩余空间 >= 保留阈值 + 本条记录字节数”，不足时拒绝写入并计入失败关闭。
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import uuid
 from collections import Counter, deque
@@ -54,10 +57,15 @@ class AuditStartupVerificationError(RuntimeError):
     """启动期审计链预检失败：拒绝在损坏/被篡改的审计历史上继续服务。"""
 
 
+class AuditStorageSpaceError(RuntimeError):
+    """启动期审计存储剩余空间低于保留阈值：拒绝启动以避免写满磁盘。"""
+
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 GENESIS_HASH = "0" * 64
 MAX_VERIFY_ERRORS = 20
+DEFAULT_AUDIT_MIN_FREE_BYTES = 64 * 1024 * 1024
 
 
 def _parse_nonnegative_int(raw: str | None) -> int:
@@ -399,12 +407,23 @@ class AuditLog:
         signing_revocation_list_path: str | None = None,
         signing_revocation_public_key: str | None = None,
         signing_revocation_public_key_path: str | None = None,
+        min_free_bytes: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
         if max_bytes is None:
             max_bytes = _parse_nonnegative_int(os.getenv("AUDIT_MAX_BYTES"))
         self.max_bytes = max(0, int(max_bytes))
+        if min_free_bytes is None:
+            raw_min_free = os.getenv("AUDIT_MIN_FREE_BYTES")
+            if raw_min_free is None or not raw_min_free.strip():
+                min_free_bytes = DEFAULT_AUDIT_MIN_FREE_BYTES
+            else:
+                min_free_bytes = _parse_nonnegative_int(raw_min_free)
+        self.min_free_bytes = max(0, int(min_free_bytes))
+        self.startup_disk_checked = False
+        self.startup_disk_free_bytes: int | None = None
+        self.startup_disk_low: bool | None = None
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -859,18 +878,34 @@ class AuditLog:
             return "hmac-sha256"
         return "none"
 
-    def _is_healthy(self, consecutive_failures: int) -> bool:
+    def _is_healthy(self, consecutive_failures: int, *, disk_low: bool = False) -> bool:
         if self._misconfigured or self.revocation_list_error:
             return False
         if self.path is None:
             return True
         if not self.enabled:
             return False
+        if disk_low:
+            return False
         return consecutive_failures == 0
+
+    def _current_disk_free_bytes(self) -> int | None:
+        if not self.enabled or self.path is None:
+            return None
+        try:
+            return int(shutil.disk_usage(self.path.parent).free)
+        except OSError:
+            return None
 
     def status(self) -> dict[str, Any]:
         """返回进程内审计运行时状态（不含路径与密钥，不扫描审计日志）。"""
         self.refresh_revocation_list()
+        disk_free_bytes: int | None = None
+        disk_low = False
+        if self.enabled and self.path is not None:
+            disk_free_bytes = self._current_disk_free_bytes()
+            if self.min_free_bytes > 0:
+                disk_low = disk_free_bytes is None or disk_free_bytes < self.min_free_bytes
         with self._stats_lock:
             consecutive_failures = self.consecutive_failures
             records_written = self.records_written
@@ -887,10 +922,13 @@ class AuditLog:
             startup_verify_first_seq = self.startup_verify_first_seq
             startup_verify_last_seq = self.startup_verify_last_seq
             startup_verify_error = self.startup_verify_error
+            startup_disk_checked = self.startup_disk_checked
+            startup_disk_free_bytes = self.startup_disk_free_bytes
+            startup_disk_low = self.startup_disk_low
         return {
             "enabled": self.enabled,
             "configured": self.path is not None,
-            "healthy": self._is_healthy(consecutive_failures),
+            "healthy": self._is_healthy(consecutive_failures, disk_low=disk_low),
             "fail_closed": self.fail_closed,
             "algorithm": self.algorithm,
             "signature_algorithm": self.signature_algorithm,
@@ -912,6 +950,9 @@ class AuditLog:
             "anchor_configured": self.anchor_path is not None,
             "anchor_history_configured": self.anchor_history_path is not None,
             "max_bytes": self.max_bytes,
+            "min_free_bytes": self.min_free_bytes,
+            "disk_free_bytes": disk_free_bytes,
+            "disk_low": disk_low,
             "records_written": records_written,
             "write_failures": write_failures,
             "anchor_writes": anchor_writes,
@@ -926,6 +967,9 @@ class AuditLog:
             "startup_verify_first_seq": startup_verify_first_seq,
             "startup_verify_last_seq": startup_verify_last_seq,
             "startup_verify_error": startup_verify_error,
+            "startup_disk_checked": startup_disk_checked,
+            "startup_disk_free_bytes": startup_disk_free_bytes,
+            "startup_disk_low": startup_disk_low,
             "last_error": last_error,
             "last_error_at": last_error_at,
         }
@@ -1127,12 +1171,32 @@ class AuditLog:
                     payload["prev_hash"] = prev_hash
                     payload["entry_hash"] = _compute_entry_hash(payload, self.hmac_key)
                     line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    line_bytes = len((line + "\n").encode("utf-8"))
+                    if self.min_free_bytes > 0:
+                        try:
+                            disk_free_bytes = int(shutil.disk_usage(self.path.parent).free)
+                        except OSError as exc:
+                            message = (
+                                "audit storage check failed: unable to determine free disk space"
+                            )
+                            self._note_failure(message, kind="write")
+                            logger.warning(
+                                "audit write refused: %s (%s)", message, type(exc).__name__
+                            )
+                            return False
+                        if disk_free_bytes < self.min_free_bytes + line_bytes:
+                            message = (
+                                f"audit storage free bytes {disk_free_bytes} below minimum "
+                                f"reserve {self.min_free_bytes} plus record {line_bytes} bytes"
+                            )
+                            self._note_failure(message, kind="write")
+                            logger.warning("audit write refused: %s", message)
+                            return False
                     if self.max_bytes > 0 and self.path.exists():
                         try:
                             current_size = self.path.stat().st_size
                         except OSError:
                             current_size = 0
-                        line_bytes = len((line + "\n").encode("utf-8"))
                         if current_size > 0 and current_size + line_bytes > self.max_bytes:
                             self.path.replace(self._next_segment_path())
                     with self.path.open("a", encoding="utf-8", newline="\n") as handle:
@@ -1809,6 +1873,43 @@ class AuditLog:
             self.startup_verify_last_seq,
         )
         return report
+
+    def run_startup_storage_check(self) -> int | None:
+        """启动期检查审计目录所在文件系统剩余空间，低于保留阈值则拒绝启动。
+
+        关闭（``min_free_bytes == 0``）、未启用审计或未配置路径时跳过并返回 None。
+        检查结果快照保留在 ``status()`` 中，便于探针与排障查看。
+        """
+        if self.path is None or not self.enabled or self.min_free_bytes <= 0:
+            return None
+        try:
+            disk_free_bytes = int(shutil.disk_usage(self.path.parent).free)
+        except OSError as exc:
+            message = "audit storage check failed: unable to determine free disk space"
+            with self._stats_lock:
+                self.startup_disk_checked = True
+                self.startup_disk_free_bytes = None
+                self.startup_disk_low = True
+            logger.error("%s (%s)", message, type(exc).__name__)
+            raise AuditStorageSpaceError(message) from exc
+        disk_low = disk_free_bytes < self.min_free_bytes
+        with self._stats_lock:
+            self.startup_disk_checked = True
+            self.startup_disk_free_bytes = disk_free_bytes
+            self.startup_disk_low = disk_low
+        if disk_low:
+            message = (
+                f"audit storage free bytes {disk_free_bytes} below minimum "
+                f"reserve {self.min_free_bytes}"
+            )
+            logger.error("audit storage check failed; refusing to start: %s", message)
+            raise AuditStorageSpaceError(message)
+        logger.info(
+            "audit storage check passed: free_bytes=%d min_free_bytes=%d",
+            disk_free_bytes,
+            self.min_free_bytes,
+        )
+        return disk_free_bytes
 
     def _build_bundle_manifest(
         self, report: dict[str, Any], generated_at: str, generated_by: str

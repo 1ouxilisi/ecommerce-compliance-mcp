@@ -1,4 +1,4 @@
-"""v0.11.0 SQLite 共享限流：跨实例持久、并发原子性、失败关闭与可观测性。"""
+"""v0.12.0 SQLite 共享限流：跨实例持久、并发原子性、失败关闭与可观测性。"""
 
 from __future__ import annotations
 
@@ -270,6 +270,7 @@ def test_production_config_rejects_unhealthy_rate_limit_store() -> None:
             enabled=True,
             fail_closed=True,
             max_bytes=10485760,
+            min_free_bytes=67108864,
             last_error=None,
         ),
         max_request_bytes=1048576,

@@ -391,7 +391,7 @@ def test_receiver_bundle_signer_trust_root_health_rotation_and_fail_closed(
         app = _receiver_app(trust_bundle=bundle1, **common)
         status, health = app.health()
         assert status == 200
-        assert health["service_version"] == "0.11.0"
+        assert health["service_version"] == "0.12.0"
         assert health["witness_set_policy_trust_bundle_configured"] is True
         assert health["witness_set_policy_trust_bundle_valid"] is True
         assert health["witness_set_policy_trust_bundle_trust_mode"] == "trust_config"

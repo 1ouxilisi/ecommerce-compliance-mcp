@@ -1,4 +1,4 @@
-"""v0.11.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
+"""v0.12.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
 
 from __future__ import annotations
 
@@ -147,6 +147,8 @@ def _secure_state(**overrides: object) -> SimpleNamespace:
             enabled=True,
             fail_closed=True,
             max_bytes=10485760,
+            min_free_bytes=67108864,
+            verify_on_start=True,
             last_error=None,
         ),
         "max_request_bytes": 1048576,
@@ -170,6 +172,8 @@ def test_production_config_errors() -> None:
                 enabled=False,
                 fail_closed=False,
                 max_bytes=0,
+                min_free_bytes=0,
+                verify_on_start=False,
                 last_error=None,
             ),
             max_request_bytes=0,
@@ -183,6 +187,7 @@ def test_production_config_errors() -> None:
     assert "AUDIT_LOG_PATH" in joined
     assert "AUDIT_FAIL_CLOSED" in joined
     assert "AUDIT_MAX_BYTES" in joined
+    assert "AUDIT_MIN_FREE_BYTES" in joined
     assert "CORS_ALLOW_ORIGINS" in joined
     assert "MAX_REQUEST_BYTES" in joined
     assert "RATE_LIMIT_PER_MINUTE" in joined
