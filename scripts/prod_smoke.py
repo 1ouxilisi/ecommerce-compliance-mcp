@@ -274,6 +274,12 @@ def main(argv: list[str] | None = None) -> int:
         status,
         "disk_free_bytes/metrics present disk_low=0",
     )
+    add(
+        "metrics_audit_fsync",
+        status == 200 and b"ecommerce_compliance_audit_fsync_enabled 1" in raw,
+        status,
+        f"audit_fsync_enabled={'1' if b'ecommerce_compliance_audit_fsync_enabled 1' in raw else 'missing'}",
+    )
 
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
     body = _json_body(raw) or {}
@@ -324,6 +330,15 @@ def main(argv: list[str] | None = None) -> int:
         f"disk_low={(audit_status or {}).get('disk_low')} "
         f"startup_disk_checked={(audit_status or {}).get('startup_disk_checked')} "
         f"startup_disk_low={(audit_status or {}).get('startup_disk_low')}",
+    )
+    add(
+        "audit_fsync_guard",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(audit_status, dict)
+        and audit_status.get("fsync_enabled") is True,
+        status,
+        f"fsync_enabled={(audit_status or {}).get('fsync_enabled')}",
     )
 
     if not args.skip_mcp:

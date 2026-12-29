@@ -1,0 +1,81 @@
+{
+  "version": "0.13.0",
+  "passed": true,
+  "checks": [
+    {
+      "name": "production_stack_v0_13_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.13.0 mcp_image=ecommerce-compliance-mcp:0.13.0-mcp"
+    },
+    {
+      "name": "api_fsync_status_default",
+      "passed": true,
+      "detail": "fsync_enabled=True min_free=67108864 disk_low=False healthy=True"
+    },
+    {
+      "name": "metrics_audit_fsync_gauge",
+      "passed": true,
+      "detail": "fsync_enabled_gauge=1.0"
+    },
+    {
+      "name": "healthz_readyz_contract_preserved",
+      "passed": true,
+      "detail": "mcp_status=200 api_ready=200"
+    },
+    {
+      "name": "container_logs_fsync_startup",
+      "passed": true,
+      "detail": "api_log_matches=1 mcp_log_matches=1"
+    },
+    {
+      "name": "production_rejects_fsync_off_api",
+      "passed": true,
+      "detail": "exit=3 err=invalid production configuration: AUDIT_FSYNC must be 1"
+    },
+    {
+      "name": "production_rejects_fsync_off_mcp",
+      "passed": true,
+      "detail": "exit=1 err=invalid production MCP configuration: AUDIT_FSYNC must be 1"
+    },
+    {
+      "name": "runtime_tmpfs_container_ready",
+      "passed": true,
+      "detail": "fsync_enabled=True startup_free=8388608"
+    },
+    {
+      "name": "runtime_fsync_initial_write_ok",
+      "passed": true,
+      "detail": "http=200 records=1 anchor_seq=1"
+    },
+    {
+      "name": "runtime_fsync_failure_rolls_back_and_fails_closed",
+      "passed": true,
+      "detail": "http=503 lines=1 anchor_seq=1 err=audit fsync failed: [Errno 5] Input/output error"
+    },
+    {
+      "name": "runtime_fsync_failure_health_and_metrics_degrade",
+      "passed": true,
+      "detail": "health=degraded ready=503 healthy=0.0"
+    },
+    {
+      "name": "runtime_fsync_recovers_auto",
+      "passed": true,
+      "detail": "http=200 records=2 write_failures=1 consecutive=0 verify=1/2 anchor_seq=2"
+    },
+    {
+      "name": "runtime_fsync_failure_logged_without_path",
+      "passed": true,
+      "detail": "fsync_failed_logged=True"
+    },
+    {
+      "name": "temp_container_cleaned",
+      "passed": true,
+      "detail": "remaining=none"
+    },
+    {
+      "name": "real_audit_log_untouched_and_prod_healthy",
+      "passed": true,
+      "detail": "sha256_prefix=461dbc85780de925 prod_healthy=True fsync=True"
+    }
+  ]
+}

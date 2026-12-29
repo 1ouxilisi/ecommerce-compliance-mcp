@@ -15,6 +15,8 @@ manifest 暴露公钥与 `key_id`，离线验签只需公钥即可验证，无�
 运行期按文件 stat 变更热加载并校验签发方签名、`crl_version` 单调递增、同版本内容一致与 `next_update` 未过期；失败关闭且保留上次有效状态。
 可选配置 `AUDIT_MIN_FREE_BYTES`（默认 64 MiB，0 关闭）后，启动期剩余空间低于阈值拒绝启动，
 运行期每次追加前校验“剩余空间 >= 保留阈值 + 本条记录字节数”，不足时拒绝写入并计入失败关闭。
+默认开启 `AUDIT_FSYNC=1`：每条审计记录写入后执行 flush + fsync，确认落盘后才更新锚点；
+fsync 失败时回滚本次未同步的追加并计入写入失败（失败关闭），恢复后自动继续；生产环境必须为 1。
 """
 
 from __future__ import annotations
@@ -408,6 +410,7 @@ class AuditLog:
         signing_revocation_public_key: str | None = None,
         signing_revocation_public_key_path: str | None = None,
         min_free_bytes: int | None = None,
+        fsync: bool | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -421,6 +424,11 @@ class AuditLog:
             else:
                 min_free_bytes = _parse_nonnegative_int(raw_min_free)
         self.min_free_bytes = max(0, int(min_free_bytes))
+        self.fsync = (
+            bool(fsync)
+            if fsync is not None
+            else _parse_bool(os.getenv("AUDIT_FSYNC"), True)
+        )
         self.startup_disk_checked = False
         self.startup_disk_free_bytes: int | None = None
         self.startup_disk_low: bool | None = None
@@ -951,6 +959,7 @@ class AuditLog:
             "anchor_history_configured": self.anchor_history_path is not None,
             "max_bytes": self.max_bytes,
             "min_free_bytes": self.min_free_bytes,
+            "fsync_enabled": self.fsync,
             "disk_free_bytes": disk_free_bytes,
             "disk_low": disk_low,
             "records_written": records_written,
@@ -1128,6 +1137,21 @@ class AuditLog:
             self._refresh_revocation_list_locked()
             return self._record_locked(entry)
 
+    def _rollback_failed_append(self, previous_size: int) -> None:
+        """fsync 失败时尽力把当前审计文件截回追加前长度，避免留下未同步记录。"""
+        if self.path is None:
+            return
+        try:
+            with self.path.open("r+b") as handle:
+                handle.truncate(previous_size)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     def _record_locked(self, entry: dict[str, Any]) -> bool:
         if self.path is None:
             if self.fail_closed:
@@ -1199,8 +1223,21 @@ class AuditLog:
                             current_size = 0
                         if current_size > 0 and current_size + line_bytes > self.max_bytes:
                             self.path.replace(self._next_segment_path())
+                    previous_size = 0
+                    if self.fsync:
+                        previous_size = self.path.stat().st_size if self.path.exists() else 0
+                    sync_error: OSError | None = None
                     with self.path.open("a", encoding="utf-8", newline="\n") as handle:
                         handle.write(line + "\n")
+                        if self.fsync:
+                            handle.flush()
+                            try:
+                                os.fsync(handle.fileno())
+                            except OSError as exc:
+                                sync_error = exc
+                    if sync_error is not None:
+                        self._rollback_failed_append(previous_size)
+                        raise OSError(f"audit fsync failed: {sync_error}") from sync_error
                     anchor_ok = self._write_anchor(next_seq, str(payload["entry_hash"]))
         except Exception as exc:  # 审计异常必须转为可观测失败，不能悄无声息丢记录
             self._note_failure(str(exc), kind="write")
@@ -1905,9 +1942,10 @@ class AuditLog:
             logger.error("audit storage check failed; refusing to start: %s", message)
             raise AuditStorageSpaceError(message)
         logger.info(
-            "audit storage check passed: free_bytes=%d min_free_bytes=%d",
+            "audit storage check passed: free_bytes=%d min_free_bytes=%d fsync_enabled=%s",
             disk_free_bytes,
             self.min_free_bytes,
+            self.fsync,
         )
         return disk_free_bytes
 

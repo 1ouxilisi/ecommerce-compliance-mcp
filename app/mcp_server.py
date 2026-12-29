@@ -138,6 +138,8 @@ def _validate_production_config() -> None:
             errors.append("AUDIT_MIN_FREE_BYTES must be greater than 0")
         if not audit.verify_on_start:
             errors.append("AUDIT_VERIFY_ON_START must be 1")
+        if not audit.fsync:
+            errors.append("AUDIT_FSYNC must be 1")
         if audit.last_error:
             errors.append(f"audit runtime error: {audit.last_error}")
     limiters = _get_limiters()

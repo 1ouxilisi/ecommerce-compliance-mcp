@@ -145,6 +145,7 @@ async def lifespan(app: FastAPI):
         "auth_enabled=%s auth_source=%s auth_keys=%d auth_active=%d auth_expired=%d "
         "audit_enabled=%s "
         "audit_fail_closed=%s audit_verify_on_start=%s audit_min_free_bytes=%d "
+        "audit_fsync=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
         __version__,
@@ -161,6 +162,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.fail_closed,
         app.state.audit.verify_on_start,
         app.state.audit.min_free_bytes,
+        app.state.audit.fsync,
         app.state.docs_enabled,
         app.state.max_request_bytes,
         len(getattr(app.state, "cors_origins", [])),
@@ -372,6 +374,7 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "startup_verify_performed": False,
         "startup_verify_valid": None,
         "min_free_bytes": 0,
+        "fsync_enabled": False,
         "disk_free_bytes": None,
         "disk_low": False,
         "startup_disk_checked": False,
@@ -471,6 +474,9 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_disk_low Whether audit storage free bytes are below the configured reserve.",
         "# TYPE ecommerce_compliance_audit_disk_low gauge",
         f"ecommerce_compliance_audit_disk_low {int(bool(audit_status.get('disk_low', False)))}",
+        "# HELP ecommerce_compliance_audit_fsync_enabled Whether each audit append is flushed and fsynced before anchor update.",
+        "# TYPE ecommerce_compliance_audit_fsync_enabled gauge",
+        f"ecommerce_compliance_audit_fsync_enabled {int(bool(audit_status.get('fsync_enabled', False)))}",
         "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
         "# TYPE ecommerce_compliance_audit_records_written_total counter",
         f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",
