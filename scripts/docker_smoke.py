@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.16.0",
+            "APP_VERSION=0.17.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.16.0", "版本 0.16.0")
+        assert_true(health["service_version"] == "0.17.0", "版本 0.17.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -391,15 +391,22 @@ def main() -> int:
         assert_true(
             audit_status["retention_segments"] == 0
             and audit_status["retention_max_bytes"] == 0
+            and audit_status["retention_max_age_seconds"] == 0
             and audit_status["retention_enabled"] is False
             and audit_status["retention_manifest_configured"] is True
             and audit_status["retention_manifest_exists"] is False
             and isinstance(audit_status["retention_retained_bytes"], int)
             and audit_status["retention_retained_bytes"] >= 0
             and audit_status["retention_over_budget"] is False
+            and audit_status["retention_over_age"] is False
             and audit_status["retention_pruned_segments"] == 0
             and audit_status["retention_pruned_bytes"] == 0
-            and audit_status["retention_error"] is None,
+            and audit_status["retention_error"] is None
+            and audit_status["startup_retention_checked"] is True
+            and audit_status["startup_retention_pruned_segments"] == 0
+            and audit_status["startup_retention_pruned_bytes"] == 0
+            and audit_status["startup_retention_manifest_updated"] is False
+            and audit_status["startup_retention_error"] is None,
             "未启用保留策略时状态默认关闭且不生成保留清单",
         )
         assert_true(
@@ -471,11 +478,17 @@ def main() -> int:
         assert_true(
             "ecommerce_compliance_audit_retention_segments 0" in metrics_text
             and "ecommerce_compliance_audit_retention_max_bytes 0" in metrics_text
+            and "ecommerce_compliance_audit_retention_max_age_seconds 0" in metrics_text
             and "ecommerce_compliance_audit_retention_retained_bytes " in metrics_text
             and "ecommerce_compliance_audit_retention_over_budget 0" in metrics_text
+            and "ecommerce_compliance_audit_retention_over_age 0" in metrics_text
             and "ecommerce_compliance_audit_retention_pruned_segments_total 0" in metrics_text
-            and "ecommerce_compliance_audit_retention_pruned_bytes_total 0" in metrics_text,
-            "/metrics 暴露审计归档保留策略配置与清理计数",
+            and "ecommerce_compliance_audit_retention_pruned_bytes_total 0" in metrics_text
+            and "ecommerce_compliance_audit_startup_retention_checked 1" in metrics_text
+            and "ecommerce_compliance_audit_startup_retention_pruned_segments 0" in metrics_text
+            and "ecommerce_compliance_audit_startup_retention_pruned_bytes 0" in metrics_text
+            and "ecommerce_compliance_audit_startup_retention_manifest_updated 0" in metrics_text,
+            "/metrics 暴露审计归档保留策略配置、年龄标记、启动收敛与清理计数",
         )
         assert_true(
             'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in metrics_text
@@ -1206,7 +1219,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.16.0", "MCP 版本 0.16.0")
+            assert_true(mcp_ready["service_version"] == "0.17.0", "MCP 版本 0.17.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

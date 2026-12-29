@@ -488,7 +488,7 @@ def test_witness_set_quorum_lifecycle_cache_and_offline_verifier(
         )
         status, health = app.health()
         assert status == 200
-        assert health["service_version"] == "0.16.0"
+        assert health["service_version"] == "0.17.0"
         assert health["witness_mode"] == "quorum"
         assert health["witness_configured"] is True
         assert health["witness_valid"] is True

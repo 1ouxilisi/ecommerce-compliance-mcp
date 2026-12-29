@@ -1,4 +1,4 @@
-"""v0.16.0 API Key 文件热重载：配置解析、原子轮换、失败关闭与 API/MCP 接入。"""
+"""v0.17.0 API Key 文件热重载：配置解析、原子轮换、失败关闭与 API/MCP 接入。"""
 
 from __future__ import annotations
 

@@ -521,6 +521,7 @@ def _verify_anchor_evidence(
             for evidence_key, report_key in (
                 ("policy_max_bytes", "manifest_policy_max_bytes"),
                 ("retained_bytes", "retained_bytes"),
+                ("policy_max_age_seconds", "manifest_policy_max_age_seconds"),
             ):
                 if (
                     evidence_key in retention_evidence

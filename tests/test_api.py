@@ -71,7 +71,7 @@ def test_healthz(client: TestClient) -> None:
     body = client.get("/healthz").json()
 
     assert body["status"] == "ok"
-    assert body["service_version"] == "0.16.0"
+    assert body["service_version"] == "0.17.0"
     assert body["rule_version"] == "v1.7"
     assert body["groups"] == 24
     assert body["keywords"] == 385

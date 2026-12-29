@@ -19,6 +19,8 @@ manifest 暴露公钥与 `key_id`，离线验签只需公钥即可验证，无�
 fsync 失败时回滚本次未同步的追加并计入写入失败（失败关闭），恢复后自动继续；生产环境必须为 1。
 在 POSIX 平台上 `AUDIT_FSYNC=1` 还会对审计文件、轮转归档、锚点替换与锚点历史所在目录执行 fsync，
 确保新建/重命名后的目录项在断电后仍可恢复（Windows 开发环境自动跳过目录 fsync）。
+可选配置 `AUDIT_RETENTION_MAX_AGE_SECONDS`（非负整数秒，默认 0 关闭）后，按归档段 mtime 裁剪超过年龄上限的旧段，
+始终保留最新 1 个归档段；启动期执行保留策略即时收敛并记录 `startup_retention_*` 状态。
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from collections import Counter, deque
 from collections.abc import Iterator
@@ -63,6 +66,10 @@ class AuditStartupVerificationError(RuntimeError):
 
 class AuditStorageSpaceError(RuntimeError):
     """启动期审计存储剩余空间低于保留阈值：拒绝启动以避免写满磁盘。"""
+
+
+class AuditRetentionError(RuntimeError):
+    """启动期审计保留策略对账/裁剪失败：拒绝在未收敛的保留状态上继续服务。"""
 
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -436,6 +443,7 @@ class AuditLog:
         fsync: bool | None = None,
         retention_segments: int | None = None,
         retention_max_bytes: int | None = None,
+        retention_max_age_seconds: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -448,6 +456,11 @@ class AuditLog:
         if retention_max_bytes is None:
             retention_max_bytes = _parse_nonnegative_int(os.getenv("AUDIT_RETENTION_MAX_BYTES"))
         self.retention_max_bytes = max(0, int(retention_max_bytes))
+        if retention_max_age_seconds is None:
+            retention_max_age_seconds = _parse_nonnegative_int(
+                os.getenv("AUDIT_RETENTION_MAX_AGE_SECONDS")
+            )
+        self.retention_max_age_seconds = max(0, int(retention_max_age_seconds))
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
         self.retention_error: str | None = None
@@ -466,6 +479,12 @@ class AuditLog:
         self.startup_disk_checked = False
         self.startup_disk_free_bytes: int | None = None
         self.startup_disk_low: bool | None = None
+        self.startup_retention_checked = False
+        self.startup_retention_checked_at: str | None = None
+        self.startup_retention_pruned_segments = 0
+        self.startup_retention_pruned_bytes = 0
+        self.startup_retention_manifest_updated = False
+        self.startup_retention_error: str | None = None
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -787,6 +806,18 @@ class AuditLog:
                 self._misconfigured = True
                 self._set_last_error(self.retention_error)
                 logger.warning("audit retention misconfigured: %s", self.last_error)
+        if (
+            self.path is not None
+            and self.retention_max_age_seconds > 0
+            and self.retention_error is None
+            and self.max_bytes <= 0
+        ):
+            self.retention_error = (
+                "AUDIT_RETENTION_MAX_AGE_SECONDS requires AUDIT_MAX_BYTES > 0"
+            )
+            self._misconfigured = True
+            self._set_last_error(self.retention_error)
+            logger.warning("audit retention misconfigured: %s", self.last_error)
         if self.path is not None:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -960,6 +991,8 @@ class AuditLog:
     def _is_healthy(self, consecutive_failures: int, *, disk_low: bool = False) -> bool:
         if self._misconfigured or self.revocation_list_error:
             return False
+        if self.startup_retention_error:
+            return False
         if self.path is None:
             return True
         if not self.enabled:
@@ -1009,6 +1042,12 @@ class AuditLog:
             startup_disk_checked = self.startup_disk_checked
             startup_disk_free_bytes = self.startup_disk_free_bytes
             startup_disk_low = self.startup_disk_low
+            startup_retention_checked = self.startup_retention_checked
+            startup_retention_checked_at = self.startup_retention_checked_at
+            startup_retention_pruned_segments = self.startup_retention_pruned_segments
+            startup_retention_pruned_bytes = self.startup_retention_pruned_bytes
+            startup_retention_manifest_updated = self.startup_retention_manifest_updated
+            startup_retention_error = self.startup_retention_error
             retention_pruned_segments = self.retention_pruned_segments
             retention_pruned_bytes = self.retention_pruned_bytes
         retention_archived_bytes: int | None = 0
@@ -1023,6 +1062,21 @@ class AuditLog:
             self.retention_manifest_path is not None
             and self.retention_manifest_path.exists()
         )
+        retention_over_age = False
+        if (
+            self.retention_max_age_seconds > 0
+            and self.enabled
+            and self.path is not None
+        ):
+            segments = self._segment_paths()
+            if segments:
+                try:
+                    newest_mtime = segments[-1].stat().st_mtime
+                    retention_over_age = (
+                        time.time() - newest_mtime
+                    ) > self.retention_max_age_seconds
+                except OSError:
+                    retention_over_age = False
         return {
             "enabled": self.enabled,
             "configured": self.path is not None,
@@ -1053,9 +1107,8 @@ class AuditLog:
             "dir_fsync_enabled": self.dir_fsync_enabled,
             "retention_segments": self.retention_segments,
             "retention_max_bytes": self.retention_max_bytes,
-            "retention_enabled": (
-                self.retention_segments > 0 or self.retention_max_bytes > 0
-            ),
+            "retention_max_age_seconds": self.retention_max_age_seconds,
+            "retention_enabled": self._retention_policy_enabled(),
             "retention_manifest_configured": self.retention_manifest_path is not None,
             "retention_manifest_exists": retention_manifest_exists,
             "retention_retained_bytes": retention_archived_bytes,
@@ -1064,6 +1117,7 @@ class AuditLog:
                 and retention_archived_bytes is not None
                 and retention_archived_bytes > self.retention_max_bytes
             ),
+            "retention_over_age": retention_over_age,
             "retention_pruned_segments": retention_pruned_segments,
             "retention_pruned_bytes": retention_pruned_bytes,
             "retention_error": self.retention_error,
@@ -1086,6 +1140,12 @@ class AuditLog:
             "startup_disk_checked": startup_disk_checked,
             "startup_disk_free_bytes": startup_disk_free_bytes,
             "startup_disk_low": startup_disk_low,
+            "startup_retention_checked": startup_retention_checked,
+            "startup_retention_checked_at": startup_retention_checked_at,
+            "startup_retention_pruned_segments": startup_retention_pruned_segments,
+            "startup_retention_pruned_bytes": startup_retention_pruned_bytes,
+            "startup_retention_manifest_updated": startup_retention_manifest_updated,
+            "startup_retention_error": startup_retention_error,
             "last_error": last_error,
             "last_error_at": last_error_at,
         }
@@ -1151,6 +1211,13 @@ class AuditLog:
             return entry
         return None
 
+    def _retention_policy_enabled(self) -> bool:
+        return bool(
+            self.retention_segments > 0
+            or self.retention_max_bytes > 0
+            or self.retention_max_age_seconds > 0
+        )
+
     def _evaluate_retention_manifest(
         self,
         *,
@@ -1159,11 +1226,12 @@ class AuditLog:
         read_error: str | None,
     ) -> dict[str, Any]:
         """校验审计归档保留清单（结构与签名）；返回可并入 verify 报告的摘要。"""
-        policy_enabled = self.retention_segments > 0 or self.retention_max_bytes > 0
+        policy_enabled = self._retention_policy_enabled()
         info: dict[str, Any] = {
             "configured": bool(policy_enabled or exists),
             "policy_segments": self.retention_segments,
             "policy_max_bytes": self.retention_max_bytes,
+            "policy_max_age_seconds": self.retention_max_age_seconds,
             "manifest_exists": exists,
             "version": None,
             "algorithm": None,
@@ -1173,6 +1241,7 @@ class AuditLog:
             "active_segments": [],
             "manifest_policy_max_bytes": None,
             "retained_bytes": None,
+            "manifest_policy_max_age_seconds": None,
             "reason": "disabled",
         }
         if self.retention_manifest_path is None:
@@ -1270,6 +1339,13 @@ class AuditLog:
                 info["valid"] = False
                 info["reason"] = "retention manifest budget fields malformed"
                 return info
+        manifest_policy_max_age_seconds: int | None = None
+        if "policy_max_age_seconds" in manifest:
+            manifest_policy_max_age_seconds = manifest.get("policy_max_age_seconds")
+            if not _is_nonnegative_int(manifest_policy_max_age_seconds):
+                info["valid"] = False
+                info["reason"] = "retention manifest age fields malformed"
+                return info
         manifest_sig_alg = manifest.get("signature_algorithm")
         manifest_key_id = manifest.get("key_id")
         manifest_public_key = manifest.get("public_key")
@@ -1346,6 +1422,7 @@ class AuditLog:
         info["active_segments"] = parsed_names
         info["manifest_policy_max_bytes"] = manifest_policy_max_bytes
         info["retained_bytes"] = retained_bytes
+        info["manifest_policy_max_age_seconds"] = manifest_policy_max_age_seconds
         info["reason"] = "ok"
         return info
 
@@ -1457,15 +1534,15 @@ class AuditLog:
         if manifest_dir_sync_error is not None:
             raise manifest_dir_sync_error
 
-    def _reconcile_retention_locked(self) -> None:
-        """在轮转或发现清单与归档段不一致时更新保留清单并清理旧归档段。"""
+    def _reconcile_retention_locked(self) -> bool:
+        """在轮转、启动或发现清单与归档段不一致时更新保留清单并清理旧归档段。"""
         if self.path is None or self.retention_manifest_path is None:
-            return
-        policy_enabled = self.retention_segments > 0 or self.retention_max_bytes > 0
+            return False
         manifest_exists = self.retention_manifest_path.exists()
-        if not manifest_exists and not policy_enabled:
-            return
+        if not manifest_exists and not self._retention_policy_enabled():
+            return False
         existing_names: list[str] = []
+        info: dict[str, Any] | None = None
         if manifest_exists:
             info = self._load_retention_manifest_info_locked()
             if info.get("valid") is not True:
@@ -1480,7 +1557,7 @@ class AuditLog:
         if not segment_paths:
             if manifest_exists and existing_names:
                 raise OSError("retention manifest active segments are missing on disk")
-            return
+            return False
         active_paths = list(segment_paths)
         if self.retention_segments > 0 and len(active_paths) > self.retention_segments:
             active_paths = active_paths[-self.retention_segments :]
@@ -1502,9 +1579,24 @@ class AuditLog:
                     continue
                 break
             active_paths = list(reversed(selected))
+        if self.retention_max_age_seconds > 0 and active_paths:
+            cutoff = time.time() - self.retention_max_age_seconds
+            selected_age: list[Path] = []
+            for path in reversed(active_paths):
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError as exc:
+                    raise OSError(f"audit retention segment stat failed: {exc}") from exc
+                if not selected_age:
+                    selected_age.append(path)
+                    continue
+                if mtime < cutoff:
+                    continue
+                selected_age.append(path)
+            active_paths = list(reversed(selected_age))
         keep_paths = active_paths
         if not keep_paths:
-            return
+            return False
         keep_names = {path.name for path in keep_paths}
         prune_paths = [path for path in segment_paths if path.name not in keep_names]
         retained_bytes = 0
@@ -1514,14 +1606,32 @@ class AuditLog:
             except OSError as exc:
                 raise OSError(f"audit retention segment stat failed: {exc}") from exc
         first_entry = self._first_chained_entry(keep_paths[0])
+        baseline_seq = int(first_entry["seq"])
+        baseline_prev_hash = str(first_entry["prev_hash"])
+        keep_name_list = [path.name for path in keep_paths]
+        manifest_changed = (
+            not manifest_exists
+            or info is None
+            or bool(prune_paths)
+            or info.get("active_segments") != keep_name_list
+            or info.get("manifest_policy_max_bytes") != self.retention_max_bytes
+            or info.get("retained_bytes") != retained_bytes
+            or info.get("manifest_policy_max_age_seconds")
+            != self.retention_max_age_seconds
+            or info.get("retained_from_seq") != baseline_seq
+            or info.get("retained_from_prev_hash") != baseline_prev_hash
+        )
+        if not manifest_changed:
+            return False
         manifest = {
             "version": 1,
             "algorithm": self.algorithm,
-            "retained_from_seq": int(first_entry["seq"]),
-            "retained_from_prev_hash": str(first_entry["prev_hash"]),
-            "active_segments": [path.name for path in keep_paths],
+            "retained_from_seq": baseline_seq,
+            "retained_from_prev_hash": baseline_prev_hash,
+            "active_segments": keep_name_list,
             "policy_max_bytes": self.retention_max_bytes,
             "retained_bytes": retained_bytes,
+            "policy_max_age_seconds": self.retention_max_age_seconds,
             "updated_at": utc_now(),
         }
         self._write_retention_manifest_locked(manifest)
@@ -1551,6 +1661,7 @@ class AuditLog:
             with self._stats_lock:
                 self.retention_pruned_segments += removed
                 self.retention_pruned_bytes += removed_bytes
+        return True
 
     def _ensure_retention_consistent_locked(self) -> None:
         """写入前确认保留清单有效，并在轮转失败遗留未登记归档段时自动收敛。"""
@@ -1572,9 +1683,7 @@ class AuditLog:
                 )
             if active_names != filesystem_names:
                 self._reconcile_retention_locked()
-        elif (
-            self.retention_segments > 0 or self.retention_max_bytes > 0
-        ) and self._segment_paths():
+        elif self._retention_policy_enabled() and self._segment_paths():
             self._reconcile_retention_locked()
 
     def _apply_retention_after_rotation_locked(self) -> None:
@@ -2199,24 +2308,24 @@ class AuditLog:
                 "reason": "disabled" if self.anchor_history_path is None else "not checked",
             },
             "retention": {
-                "configured": bool(
-                    self.retention_segments > 0 or self.retention_max_bytes > 0
-                ),
+                "configured": self._retention_policy_enabled(),
                 "policy_segments": self.retention_segments,
                 "policy_max_bytes": self.retention_max_bytes,
+                "policy_max_age_seconds": self.retention_max_age_seconds,
                 "manifest_exists": False,
                 "version": None,
                 "algorithm": None,
                 "valid": None
-                if self.retention_segments == 0 and self.retention_max_bytes == 0
+                if not self._retention_policy_enabled()
                 else True,
                 "retained_from_seq": None,
                 "retained_from_prev_hash": None,
                 "active_segments": [],
                 "manifest_policy_max_bytes": None,
                 "retained_bytes": None,
+                "manifest_policy_max_age_seconds": None,
                 "reason": "disabled"
-                if self.retention_segments == 0 and self.retention_max_bytes == 0
+                if not self._retention_policy_enabled()
                 else "not checked",
             },
             "errors": [],
@@ -2537,8 +2646,7 @@ class AuditLog:
             "history_parse_error": history_parse_error,
             "history_read_error": anchor_history_read_error is not None,
             "retention_manifest_configured": bool(
-                self.retention_segments > 0
-                or self.retention_max_bytes > 0
+                self._retention_policy_enabled()
                 or retention_manifest_exists
             ),
             "retention_manifest_exists": retention_manifest_exists,
@@ -2655,6 +2763,102 @@ class AuditLog:
             self.dir_fsync_enabled,
         )
         return disk_free_bytes
+
+    def run_startup_retention(self) -> dict[str, Any] | None:
+        """启动期按当前保留策略即时收敛归档段与保留清单，并记录本次启动统计。
+
+        未配置审计路径或未启用审计时跳过并返回 None。保留配置本身有误时仅记录
+        ``startup_retention_error`` 并由生产配置校验拒绝启动；对账/裁剪失败则抛出
+        ``AuditRetentionError`` 阻止在无法收敛的保留状态上继续服务。
+        """
+        if self.path is None or not self.enabled or self._lock_path is None:
+            return None
+        if self.retention_error:
+            with self._stats_lock:
+                self.startup_retention_checked = True
+                self.startup_retention_checked_at = utc_now()
+                self.startup_retention_pruned_segments = 0
+                self.startup_retention_pruned_bytes = 0
+                self.startup_retention_manifest_updated = False
+                self.startup_retention_error = self.retention_error
+            return None
+        with self._stats_lock:
+            before_segments = self.retention_pruned_segments
+            before_bytes = self.retention_pruned_bytes
+        manifest_before: tuple[int, int, int] | None = None
+        if self.retention_manifest_path is not None:
+            try:
+                st = self.retention_manifest_path.stat()
+                manifest_before = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    getattr(st, "st_ino", 0),
+                )
+            except OSError:
+                manifest_before = None
+        manifest_updated = False
+        try:
+            with self._crypto_lock:
+                with self._lock:
+                    with _interprocess_lock(self._lock_path):
+                        manifest_updated = self._reconcile_retention_locked()
+        except Exception as exc:
+            message = str(exc)
+            manifest_after: tuple[int, int, int] | None = None
+            if self.retention_manifest_path is not None:
+                try:
+                    st = self.retention_manifest_path.stat()
+                    manifest_after = (
+                        st.st_mtime_ns,
+                        st.st_size,
+                        getattr(st, "st_ino", 0),
+                    )
+                except OSError:
+                    manifest_after = None
+            if manifest_after != manifest_before:
+                manifest_updated = True
+            with self._stats_lock:
+                self.startup_retention_checked = True
+                self.startup_retention_checked_at = utc_now()
+                self.startup_retention_pruned_segments = (
+                    self.retention_pruned_segments - before_segments
+                )
+                self.startup_retention_pruned_bytes = (
+                    self.retention_pruned_bytes - before_bytes
+                )
+                self.startup_retention_manifest_updated = manifest_updated
+                self.startup_retention_error = message
+            logger.error("audit startup retention failed; refusing to start: %s", message)
+            raise AuditRetentionError(message) from exc
+        with self._stats_lock:
+            pruned_segments = self.retention_pruned_segments - before_segments
+            pruned_bytes = self.retention_pruned_bytes - before_bytes
+            checked_at = utc_now()
+            self.startup_retention_checked = True
+            self.startup_retention_checked_at = checked_at
+            self.startup_retention_pruned_segments = pruned_segments
+            self.startup_retention_pruned_bytes = pruned_bytes
+            self.startup_retention_manifest_updated = manifest_updated
+            self.startup_retention_error = None
+        status_snapshot = self.status()
+        snapshot = {
+            "checked_at": checked_at,
+            "pruned_segments": pruned_segments,
+            "pruned_bytes": pruned_bytes,
+            "manifest_updated": manifest_updated,
+            "over_age": status_snapshot.get("retention_over_age", False),
+            "over_budget": status_snapshot.get("retention_over_budget", False),
+        }
+        logger.info(
+            "audit startup retention checked: pruned_segments=%d pruned_bytes=%d "
+            "manifest_updated=%s over_age=%s over_budget=%s",
+            pruned_segments,
+            pruned_bytes,
+            manifest_updated,
+            snapshot["over_age"],
+            snapshot["over_budget"],
+        )
+        return snapshot
 
     def _build_bundle_manifest(
         self, report: dict[str, Any], generated_at: str, generated_by: str

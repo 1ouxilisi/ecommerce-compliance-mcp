@@ -1,0 +1,124 @@
+{
+  "version": "0.17.0",
+  "generated_at": "2026-12-29T14:14:53Z",
+  "passed": true,
+  "passed_count": 23,
+  "total_count": 23,
+  "checks": [
+    {
+      "name": "production_stack_v0_17_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.17.0 mcp_image=ecommerce-compliance-mcp:0.17.0-mcp"
+    },
+    {
+      "name": "production_retention_age_defaults_disabled",
+      "passed": true,
+      "detail": "max_age=0 startup_checked=True startup_pruned_segments=0 healthy=True"
+    },
+    {
+      "name": "production_metrics_retention_age_defaults",
+      "passed": true,
+      "detail": "max_age=0.0 over_age=0.0 startup_checked=1.0"
+    },
+    {
+      "name": "production_verify_retention_age_disabled",
+      "passed": true,
+      "detail": "valid=True policy_max_age=0 reason=disabled"
+    },
+    {
+      "name": "mcp_healthz_readyz_v0_17_0",
+      "passed": true,
+      "detail": "mcp_version=0.17.0 ready=200"
+    },
+    {
+      "name": "temp_container_ready_age_configured",
+      "passed": true,
+      "detail": "max_age=3600 startup_checked=True manifest_exists=False healthy=True"
+    },
+    {
+      "name": "forty_two_checks_created_signed_age_manifest",
+      "passed": true,
+      "detail": "records=42 archives=6 active=6 retained_bytes=21657 policy_max_age=3600"
+    },
+    {
+      "name": "api_verify_age_manifest_baseline",
+      "passed": true,
+      "detail": "first_seq=1 last_seq=42 segments=7"
+    },
+    {
+      "name": "startup_age_prune_converges_on_restart",
+      "passed": true,
+      "detail": "pruned_segments=2 pruned_bytes=7211 active=4 baseline_seq=13 over_age=False"
+    },
+    {
+      "name": "api_verify_after_startup_age_prune",
+      "passed": true,
+      "detail": "first_seq=13 last_seq=42 checked=30"
+    },
+    {
+      "name": "temp_metrics_after_startup_age_prune",
+      "passed": true,
+      "detail": "startup_pruned_segments=2.0 startup_pruned_bytes=7211.0"
+    },
+    {
+      "name": "offline_bundle_verify_age_manifest",
+      "passed": true,
+      "detail": "rc=0 valid=True first_seq=13 policy_max_age=3600"
+    },
+    {
+      "name": "offline_stream_verify_age_manifest",
+      "passed": true,
+      "detail": "rc=0 valid=True first_seq=13 retained_bytes=14446"
+    },
+    {
+      "name": "offline_verify_detects_tampered_manifest_age_field",
+      "passed": true,
+      "detail": "rc=1 errors=['manifest retention mismatch with retention_manifest evidence: policy_max_age_seconds', 'retention manifest signature invalid']"
+    },
+    {
+      "name": "write_after_age_prune_continues_chain",
+      "passed": true,
+      "detail": "records=1 last_seq=43 healthy=True"
+    },
+    {
+      "name": "startup_segment_tighten_converges_immediately",
+      "passed": true,
+      "detail": "pruned_segments=3 pruned_bytes=10834 active=2 baseline_seq=31"
+    },
+    {
+      "name": "verify_and_metrics_after_segment_tighten",
+      "passed": true,
+      "detail": "first_seq=31 last_seq=43 segments=3"
+    },
+    {
+      "name": "startup_retention_idempotent_on_same_config_restart",
+      "passed": true,
+      "detail": "pruned_segments=0 manifest_updated=False"
+    },
+    {
+      "name": "startup_keeps_newest_over_age_segment_and_flags",
+      "passed": true,
+      "detail": "active=['audit.jsonl.00000007'] retained_bytes=3610 pruned_segments=1 over_age=True"
+    },
+    {
+      "name": "verify_valid_with_newest_over_age_segment",
+      "passed": true,
+      "detail": "first_seq=37 last_seq=43 over_age_flag=True"
+    },
+    {
+      "name": "startup_rejects_age_policy_without_audit_max_bytes",
+      "passed": true,
+      "detail": "rc=3 tail=ERROR:    Application startup failed. Exiting."
+    },
+    {
+      "name": "startup_rejects_manifest_age_field_malformed",
+      "passed": true,
+      "detail": "rc=3 tail=ERROR:    Application startup failed. Exiting."
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy",
+      "passed": true,
+      "detail": "sha256=8eff438bc755b5ce health=ok"
+    }
+  ]
+}

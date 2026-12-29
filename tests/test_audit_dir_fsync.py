@@ -1,4 +1,4 @@
-"""v0.16.0 审计目录项落盘耐久（父目录 fsync）测试。"""
+"""v0.17.0 审计目录项落盘耐久（父目录 fsync）测试。"""
 
 from __future__ import annotations
 

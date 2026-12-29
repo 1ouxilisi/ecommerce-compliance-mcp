@@ -292,12 +292,18 @@ def main(argv: list[str] | None = None) -> int:
         status == 200
         and b"ecommerce_compliance_audit_retention_segments 0" in raw
         and b"ecommerce_compliance_audit_retention_max_bytes 0" in raw
+        and b"ecommerce_compliance_audit_retention_max_age_seconds 0" in raw
         and b"ecommerce_compliance_audit_retention_retained_bytes " in raw
         and b"ecommerce_compliance_audit_retention_over_budget 0" in raw
+        and b"ecommerce_compliance_audit_retention_over_age 0" in raw
         and b"ecommerce_compliance_audit_retention_pruned_segments_total 0" in raw
-        and b"ecommerce_compliance_audit_retention_pruned_bytes_total 0" in raw,
+        and b"ecommerce_compliance_audit_retention_pruned_bytes_total 0" in raw
+        and b"ecommerce_compliance_audit_startup_retention_checked 1" in raw
+        and b"ecommerce_compliance_audit_startup_retention_pruned_segments 0" in raw
+        and b"ecommerce_compliance_audit_startup_retention_pruned_bytes 0" in raw
+        and b"ecommerce_compliance_audit_startup_retention_manifest_updated 0" in raw,
         status,
-        "audit_retention_segments=0 max_bytes=0 over_budget=0 pruned_total=0",
+        "audit_retention_segments=0 max_bytes=0 max_age=0 over_budget=0 over_age=0 startup_checked=1 pruned_total=0",
     )
 
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
@@ -375,18 +381,28 @@ def main(argv: list[str] | None = None) -> int:
         and isinstance(audit_status, dict)
         and audit_status.get("retention_segments") == 0
         and audit_status.get("retention_max_bytes") == 0
+        and audit_status.get("retention_max_age_seconds") == 0
         and audit_status.get("retention_enabled") is False
         and audit_status.get("retention_manifest_configured") is True
         and audit_status.get("retention_manifest_exists") is False
         and isinstance(audit_status.get("retention_retained_bytes"), int)
         and audit_status.get("retention_retained_bytes") >= 0
         and audit_status.get("retention_over_budget") is False
+        and audit_status.get("retention_over_age") is False
         and audit_status.get("retention_pruned_segments") == 0
         and audit_status.get("retention_pruned_bytes") == 0
-        and audit_status.get("retention_error") is None,
+        and audit_status.get("retention_error") is None
+        and audit_status.get("startup_retention_checked") is True
+        and audit_status.get("startup_retention_pruned_segments") == 0
+        and audit_status.get("startup_retention_pruned_bytes") == 0
+        and audit_status.get("startup_retention_manifest_updated") is False
+        and audit_status.get("startup_retention_error") is None,
         status,
         f"retention_segments={(audit_status or {}).get('retention_segments')} "
         f"retention_max_bytes={(audit_status or {}).get('retention_max_bytes')} "
+        f"retention_max_age_seconds={(audit_status or {}).get('retention_max_age_seconds')} "
+        f"retention_over_age={(audit_status or {}).get('retention_over_age')} "
+        f"startup_retention_checked={(audit_status or {}).get('startup_retention_checked')} "
         f"retention_retained_bytes={(audit_status or {}).get('retention_retained_bytes')} "
         f"retention_over_budget={(audit_status or {}).get('retention_over_budget')} "
         f"retention_manifest_exists={(audit_status or {}).get('retention_manifest_exists')} "

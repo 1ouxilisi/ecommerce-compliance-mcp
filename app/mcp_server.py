@@ -140,6 +140,8 @@ def _validate_production_config() -> None:
             errors.append("AUDIT_VERIFY_ON_START must be 1")
         if not audit.fsync:
             errors.append("AUDIT_FSYNC must be 1")
+        if audit.retention_error:
+            errors.append(f"audit retention error: {audit.retention_error}")
         if audit.last_error:
             errors.append(f"audit runtime error: {audit.last_error}")
     limiters = _get_limiters()
@@ -157,6 +159,7 @@ def _initialize_runtime() -> None:
     audit = _get_audit()
     audit.run_startup_verification()
     audit.run_startup_storage_check()
+    audit.run_startup_retention()
     _get_limiters()
     _validate_production_config()
 
