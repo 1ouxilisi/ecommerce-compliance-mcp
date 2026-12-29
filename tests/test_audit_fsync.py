@@ -1,4 +1,4 @@
-"""v0.15.0 审计写入落盘耐久（AUDIT_FSYNC）测试。"""
+"""v0.16.0 审计写入落盘耐久（AUDIT_FSYNC）测试。"""
 
 from __future__ import annotations
 

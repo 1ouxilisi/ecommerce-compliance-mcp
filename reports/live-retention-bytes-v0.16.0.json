@@ -1,0 +1,89 @@
+{
+  "version": "0.16.0",
+  "generated_at": "2026-12-29T13:03:34Z",
+  "passed": true,
+  "passed_count": 16,
+  "total_count": 16,
+  "checks": [
+    {
+      "name": "production_stack_v0_16_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.16.0 mcp_image=ecommerce-compliance-mcp:0.16.0-mcp"
+    },
+    {
+      "name": "production_retention_defaults_disabled",
+      "passed": true,
+      "detail": "segments=0 max_bytes=0 retained_bytes=0 manifest_exists=False healthy=True"
+    },
+    {
+      "name": "production_metrics_retention_bytes_defaults",
+      "passed": true,
+      "detail": "max_bytes=0.0 retained_bytes=0.0 over_budget=0.0 pruned_bytes_total=0.0"
+    },
+    {
+      "name": "production_verify_retention_bytes_disabled",
+      "passed": true,
+      "detail": "valid=True policy_max_bytes=0 reason=disabled"
+    },
+    {
+      "name": "mcp_healthz_readyz_v0_16_0",
+      "passed": true,
+      "detail": "mcp_version=0.16.0 ready=200"
+    },
+    {
+      "name": "temp_container_ready_budget_configured",
+      "passed": true,
+      "detail": "segments=0 max_bytes=9000 manifest_exists=False healthy=True"
+    },
+    {
+      "name": "forty_checks_pruned_to_byte_budget",
+      "passed": true,
+      "detail": "records=40 pruned_segments=4 pruned_bytes=14437 retained_bytes=7220 over_budget=False"
+    },
+    {
+      "name": "filesystem_matches_manifest_budget",
+      "passed": true,
+      "detail": "archives=['audit.jsonl.00000005', 'audit.jsonl.00000006'] active=['audit.jsonl.00000005', 'audit.jsonl.00000006'] retained_bytes=7220 policy_max_bytes=9000 baseline_seq=25"
+    },
+    {
+      "name": "api_verify_retention_bytes_baseline",
+      "passed": true,
+      "detail": "first_seq=25 last_seq=40 checked=16 retained_bytes=7220"
+    },
+    {
+      "name": "summary_entries_active_segments_only",
+      "passed": true,
+      "detail": "summary_total=16 entries_total=16 first_seq=40 last_seq=25"
+    },
+    {
+      "name": "offline_bundle_verify_retention_bytes_baseline",
+      "passed": true,
+      "detail": "rc=0 valid=True first_seq=25 last_seq=40 retained_bytes=7220"
+    },
+    {
+      "name": "offline_stream_verify_retention_bytes_baseline",
+      "passed": true,
+      "detail": "rc=0 valid=True first_seq=25 last_seq=40 retained_bytes=7220"
+    },
+    {
+      "name": "tampered_active_segment_size_fail_closed",
+      "passed": true,
+      "detail": "verify_valid=False reason=retention active segments size mismatch post=503 last_error=retention manifest invalid: retention active segments size mismatch ready=503"
+    },
+    {
+      "name": "active_segment_restore_auto_recovery",
+      "passed": true,
+      "detail": "records=41 last_seq=41 healthy=True"
+    },
+    {
+      "name": "startup_rejects_budget_below_max_bytes",
+      "passed": true,
+      "detail": "rc=3 tail=ERROR:    Application startup failed. Exiting."
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy",
+      "passed": true,
+      "detail": "sha256=48f02cbef4775d4b health=ok"
+    }
+  ]
+}

@@ -146,7 +146,7 @@ async def lifespan(app: FastAPI):
         "audit_enabled=%s "
         "audit_fail_closed=%s audit_verify_on_start=%s audit_min_free_bytes=%d "
         "audit_fsync=%s audit_dir_fsync=%s "
-        "audit_retention_segments=%d audit_retention_manifest=%s "
+        "audit_retention_segments=%d audit_retention_max_bytes=%d audit_retention_manifest=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
         __version__,
@@ -166,6 +166,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.fsync,
         app.state.audit.dir_fsync_enabled,
         app.state.audit.retention_segments,
+        app.state.audit.retention_max_bytes,
         bool(
             app.state.audit.retention_manifest_path is not None
             and app.state.audit.retention_manifest_path.exists()
@@ -384,7 +385,11 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "fsync_enabled": False,
         "dir_fsync_enabled": False,
         "retention_segments": 0,
+        "retention_max_bytes": 0,
+        "retention_retained_bytes": 0,
+        "retention_over_budget": False,
         "retention_pruned_segments": 0,
+        "retention_pruned_bytes": 0,
         "disk_free_bytes": None,
         "disk_low": False,
         "startup_disk_checked": False,
@@ -493,9 +498,21 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_retention_segments Configured maximum archived audit segments to retain (0 disables pruning).",
         "# TYPE ecommerce_compliance_audit_retention_segments gauge",
         f"ecommerce_compliance_audit_retention_segments {int(audit_status.get('retention_segments', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_retention_max_bytes Configured maximum bytes of archived audit segments to retain (0 disables byte budget).",
+        "# TYPE ecommerce_compliance_audit_retention_max_bytes gauge",
+        f"ecommerce_compliance_audit_retention_max_bytes {int(audit_status.get('retention_max_bytes', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_retention_retained_bytes Total bytes of archived audit segments currently retained on disk.",
+        "# TYPE ecommerce_compliance_audit_retention_retained_bytes gauge",
+        f"ecommerce_compliance_audit_retention_retained_bytes {int(audit_status.get('retention_retained_bytes', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_retention_over_budget Whether retained archived audit bytes exceed the configured byte budget.",
+        "# TYPE ecommerce_compliance_audit_retention_over_budget gauge",
+        f"ecommerce_compliance_audit_retention_over_budget {int(bool(audit_status.get('retention_over_budget', False)))}",
         "# HELP ecommerce_compliance_audit_retention_pruned_segments_total Archived audit segments pruned by this process.",
         "# TYPE ecommerce_compliance_audit_retention_pruned_segments_total counter",
         f"ecommerce_compliance_audit_retention_pruned_segments_total {int(audit_status.get('retention_pruned_segments', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_retention_pruned_bytes_total Archived audit segment bytes pruned by this process.",
+        "# TYPE ecommerce_compliance_audit_retention_pruned_bytes_total counter",
+        f"ecommerce_compliance_audit_retention_pruned_bytes_total {int(audit_status.get('retention_pruned_bytes', 0) or 0)}",
         "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
         "# TYPE ecommerce_compliance_audit_records_written_total counter",
         f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",

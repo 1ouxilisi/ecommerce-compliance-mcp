@@ -518,6 +518,21 @@ def _verify_anchor_evidence(
                     add_error(
                         f"manifest retention mismatch with retention_manifest evidence: {key}"
                     )
+            for evidence_key, report_key in (
+                ("policy_max_bytes", "manifest_policy_max_bytes"),
+                ("retained_bytes", "retained_bytes"),
+            ):
+                if (
+                    evidence_key in retention_evidence
+                    or manifest_retention.get(report_key) is not None
+                ):
+                    if manifest_retention.get(report_key) != retention_evidence.get(
+                        evidence_key
+                    ):
+                        add_error(
+                            "manifest retention mismatch with retention_manifest evidence: "
+                            f"{evidence_key}"
+                        )
             retention_sig_alg = retention_evidence.get("signature_algorithm")
             if retention_sig_alg == "ed25519":
                 retention_key_id = retention_evidence.get("key_id")

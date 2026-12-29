@@ -163,6 +163,10 @@ def _is_seq(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
+def _is_nonnegative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _is_hex64(value: Any) -> bool:
     return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
 
@@ -431,6 +435,7 @@ class AuditLog:
         min_free_bytes: int | None = None,
         fsync: bool | None = None,
         retention_segments: int | None = None,
+        retention_max_bytes: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -440,7 +445,11 @@ class AuditLog:
         if retention_segments is None:
             retention_segments = _parse_nonnegative_int(os.getenv("AUDIT_RETENTION_SEGMENTS"))
         self.retention_segments = max(0, int(retention_segments))
+        if retention_max_bytes is None:
+            retention_max_bytes = _parse_nonnegative_int(os.getenv("AUDIT_RETENTION_MAX_BYTES"))
+        self.retention_max_bytes = max(0, int(retention_max_bytes))
         self.retention_pruned_segments = 0
+        self.retention_pruned_bytes = 0
         self.retention_error: str | None = None
         if min_free_bytes is None:
             raw_min_free = os.getenv("AUDIT_MIN_FREE_BYTES")
@@ -763,6 +772,21 @@ class AuditLog:
                     logger.warning("audit retention misconfigured: %s", self.last_error)
             except OSError:
                 pass
+        if self.path is not None and self.retention_max_bytes > 0 and self.retention_error is None:
+            if self.max_bytes <= 0:
+                self.retention_error = (
+                    "AUDIT_RETENTION_MAX_BYTES requires AUDIT_MAX_BYTES > 0"
+                )
+                self._misconfigured = True
+                self._set_last_error(self.retention_error)
+                logger.warning("audit retention misconfigured: %s", self.last_error)
+            elif self.retention_max_bytes < self.max_bytes:
+                self.retention_error = (
+                    "AUDIT_RETENTION_MAX_BYTES must be at least AUDIT_MAX_BYTES"
+                )
+                self._misconfigured = True
+                self._set_last_error(self.retention_error)
+                logger.warning("audit retention misconfigured: %s", self.last_error)
         if self.path is not None:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -986,6 +1010,15 @@ class AuditLog:
             startup_disk_free_bytes = self.startup_disk_free_bytes
             startup_disk_low = self.startup_disk_low
             retention_pruned_segments = self.retention_pruned_segments
+            retention_pruned_bytes = self.retention_pruned_bytes
+        retention_archived_bytes: int | None = 0
+        if self.enabled and self.path is not None:
+            try:
+                retention_archived_bytes = sum(
+                    path.stat().st_size for path in self._segment_paths()
+                )
+            except OSError:
+                retention_archived_bytes = None
         retention_manifest_exists = bool(
             self.retention_manifest_path is not None
             and self.retention_manifest_path.exists()
@@ -1019,10 +1052,20 @@ class AuditLog:
             "fsync_enabled": self.fsync,
             "dir_fsync_enabled": self.dir_fsync_enabled,
             "retention_segments": self.retention_segments,
-            "retention_enabled": self.retention_segments > 0,
+            "retention_max_bytes": self.retention_max_bytes,
+            "retention_enabled": (
+                self.retention_segments > 0 or self.retention_max_bytes > 0
+            ),
             "retention_manifest_configured": self.retention_manifest_path is not None,
             "retention_manifest_exists": retention_manifest_exists,
+            "retention_retained_bytes": retention_archived_bytes,
+            "retention_over_budget": bool(
+                self.retention_max_bytes > 0
+                and retention_archived_bytes is not None
+                and retention_archived_bytes > self.retention_max_bytes
+            ),
             "retention_pruned_segments": retention_pruned_segments,
+            "retention_pruned_bytes": retention_pruned_bytes,
             "retention_error": self.retention_error,
             "disk_free_bytes": disk_free_bytes,
             "disk_low": disk_low,
@@ -1116,9 +1159,11 @@ class AuditLog:
         read_error: str | None,
     ) -> dict[str, Any]:
         """校验审计归档保留清单（结构与签名）；返回可并入 verify 报告的摘要。"""
+        policy_enabled = self.retention_segments > 0 or self.retention_max_bytes > 0
         info: dict[str, Any] = {
-            "configured": bool(self.retention_segments > 0 or exists),
+            "configured": bool(policy_enabled or exists),
             "policy_segments": self.retention_segments,
+            "policy_max_bytes": self.retention_max_bytes,
             "manifest_exists": exists,
             "version": None,
             "algorithm": None,
@@ -1126,18 +1171,20 @@ class AuditLog:
             "retained_from_seq": None,
             "retained_from_prev_hash": None,
             "active_segments": [],
+            "manifest_policy_max_bytes": None,
+            "retained_bytes": None,
             "reason": "disabled",
         }
         if self.retention_manifest_path is None:
-            info["valid"] = None if self.retention_segments == 0 else False
-            info["reason"] = "disabled" if self.retention_segments == 0 else "audit path not configured"
+            info["valid"] = None if not policy_enabled else False
+            info["reason"] = "disabled" if not policy_enabled else "audit path not configured"
             return info
         if read_error:
             info["valid"] = False
             info["reason"] = "retention manifest read failed"
             return info
         if not exists:
-            if self.retention_segments > 0:
+            if policy_enabled:
                 info["valid"] = True
                 info["reason"] = "not created yet"
             else:
@@ -1210,6 +1257,19 @@ class AuditLog:
                 return info
             previous_index = index
             parsed_names.append(name)
+        has_budget_fields = "policy_max_bytes" in manifest or "retained_bytes" in manifest
+        manifest_policy_max_bytes: int | None = None
+        retained_bytes: int | None = None
+        if has_budget_fields:
+            manifest_policy_max_bytes = manifest.get("policy_max_bytes")
+            retained_bytes = manifest.get("retained_bytes")
+            if not (
+                _is_nonnegative_int(manifest_policy_max_bytes)
+                and _is_nonnegative_int(retained_bytes)
+            ):
+                info["valid"] = False
+                info["reason"] = "retention manifest budget fields malformed"
+                return info
         manifest_sig_alg = manifest.get("signature_algorithm")
         manifest_key_id = manifest.get("key_id")
         manifest_public_key = manifest.get("public_key")
@@ -1284,19 +1344,52 @@ class AuditLog:
         info["retained_from_seq"] = int(retained_from_seq)
         info["retained_from_prev_hash"] = str(retained_from_prev_hash)
         info["active_segments"] = parsed_names
+        info["manifest_policy_max_bytes"] = manifest_policy_max_bytes
+        info["retained_bytes"] = retained_bytes
         info["reason"] = "ok"
+        return info
+
+    def _apply_retention_manifest_size_check(self, info: dict[str, Any]) -> dict[str, Any]:
+        """清单带 retained_bytes 时核对活动归档段实际字节数，防止段文件被静默增删。"""
+        if info.get("valid") is not True or self.path is None:
+            return info
+        retained_bytes = info.get("retained_bytes")
+        if retained_bytes is None:
+            return info
+        total = 0
+        for name in info.get("active_segments") or []:
+            segment = self.path.with_name(str(name))
+            if not segment.exists():
+                return info
+            try:
+                total += segment.stat().st_size
+            except OSError:
+                info["valid"] = False
+                info["reason"] = "retention active segment stat failed"
+                return info
+        if total != int(retained_bytes):
+            info["valid"] = False
+            info["reason"] = "retention active segments size mismatch"
         return info
 
     def _load_retention_manifest_info_locked(self) -> dict[str, Any]:
         assert self.retention_manifest_path is not None
         manifest_path = self.retention_manifest_path
         if not manifest_path.exists():
-            return self._evaluate_retention_manifest(exists=False, raw=None, read_error=None)
+            return self._apply_retention_manifest_size_check(
+                self._evaluate_retention_manifest(exists=False, raw=None, read_error=None)
+            )
         try:
             raw = manifest_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return self._evaluate_retention_manifest(exists=True, raw=None, read_error="read failed")
-        return self._evaluate_retention_manifest(exists=True, raw=raw, read_error=None)
+            return self._apply_retention_manifest_size_check(
+                self._evaluate_retention_manifest(
+                    exists=True, raw=None, read_error="read failed"
+                )
+            )
+        return self._apply_retention_manifest_size_check(
+            self._evaluate_retention_manifest(exists=True, raw=raw, read_error=None)
+        )
 
     def _first_chained_entry(self, path: Path) -> dict[str, Any]:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -1368,8 +1461,9 @@ class AuditLog:
         """在轮转或发现清单与归档段不一致时更新保留清单并清理旧归档段。"""
         if self.path is None or self.retention_manifest_path is None:
             return
+        policy_enabled = self.retention_segments > 0 or self.retention_max_bytes > 0
         manifest_exists = self.retention_manifest_path.exists()
-        if not manifest_exists and self.retention_segments == 0:
+        if not manifest_exists and not policy_enabled:
             return
         existing_names: list[str] = []
         if manifest_exists:
@@ -1387,17 +1481,38 @@ class AuditLog:
             if manifest_exists and existing_names:
                 raise OSError("retention manifest active segments are missing on disk")
             return
-        if not manifest_exists and self.retention_segments == 0:
-            return
         active_paths = list(segment_paths)
         if self.retention_segments > 0 and len(active_paths) > self.retention_segments:
-            prune_paths = active_paths[: -self.retention_segments]
-            keep_paths = active_paths[-self.retention_segments :]
-        else:
-            prune_paths = []
-            keep_paths = active_paths
+            active_paths = active_paths[-self.retention_segments :]
+        if self.retention_max_bytes > 0 and active_paths:
+            selected: list[Path] = []
+            selected_bytes = 0
+            for path in reversed(active_paths):
+                try:
+                    size = path.stat().st_size
+                except OSError as exc:
+                    raise OSError(f"audit retention segment stat failed: {exc}") from exc
+                if not selected:
+                    selected.append(path)
+                    selected_bytes += size
+                    continue
+                if selected_bytes + size <= self.retention_max_bytes:
+                    selected.append(path)
+                    selected_bytes += size
+                    continue
+                break
+            active_paths = list(reversed(selected))
+        keep_paths = active_paths
         if not keep_paths:
             return
+        keep_names = {path.name for path in keep_paths}
+        prune_paths = [path for path in segment_paths if path.name not in keep_names]
+        retained_bytes = 0
+        for path in keep_paths:
+            try:
+                retained_bytes += path.stat().st_size
+            except OSError as exc:
+                raise OSError(f"audit retention segment stat failed: {exc}") from exc
         first_entry = self._first_chained_entry(keep_paths[0])
         manifest = {
             "version": 1,
@@ -1405,26 +1520,37 @@ class AuditLog:
             "retained_from_seq": int(first_entry["seq"]),
             "retained_from_prev_hash": str(first_entry["prev_hash"]),
             "active_segments": [path.name for path in keep_paths],
+            "policy_max_bytes": self.retention_max_bytes,
+            "retained_bytes": retained_bytes,
             "updated_at": utc_now(),
         }
         self._write_retention_manifest_locked(manifest)
         removed = 0
+        removed_bytes = 0
         for path in prune_paths:
             try:
-                path.unlink()
-                removed += 1
+                size = path.stat().st_size
             except FileNotFoundError:
-                pass
+                continue
+            except OSError:
+                size = 0
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
             except OSError as exc:
                 raise OSError(f"audit retention prune failed: {exc}") from exc
+            removed += 1
+            removed_bytes += size
         if self.fsync:
             try:
                 _fsync_directory(self.path.parent)
             except OSError as exc:
                 raise OSError(f"audit retention prune directory fsync failed: {exc}") from exc
-        if removed:
+        if removed or removed_bytes:
             with self._stats_lock:
                 self.retention_pruned_segments += removed
+                self.retention_pruned_bytes += removed_bytes
 
     def _ensure_retention_consistent_locked(self) -> None:
         """写入前确认保留清单有效，并在轮转失败遗留未登记归档段时自动收敛。"""
@@ -1446,7 +1572,9 @@ class AuditLog:
                 )
             if active_names != filesystem_names:
                 self._reconcile_retention_locked()
-        elif self.retention_segments > 0 and self._segment_paths():
+        elif (
+            self.retention_segments > 0 or self.retention_max_bytes > 0
+        ) and self._segment_paths():
             self._reconcile_retention_locked()
 
     def _apply_retention_after_rotation_locked(self) -> None:
@@ -2071,16 +2199,25 @@ class AuditLog:
                 "reason": "disabled" if self.anchor_history_path is None else "not checked",
             },
             "retention": {
-                "configured": bool(self.retention_segments > 0),
+                "configured": bool(
+                    self.retention_segments > 0 or self.retention_max_bytes > 0
+                ),
                 "policy_segments": self.retention_segments,
+                "policy_max_bytes": self.retention_max_bytes,
                 "manifest_exists": False,
                 "version": None,
                 "algorithm": None,
-                "valid": None if self.retention_segments == 0 else True,
+                "valid": None
+                if self.retention_segments == 0 and self.retention_max_bytes == 0
+                else True,
                 "retained_from_seq": None,
                 "retained_from_prev_hash": None,
                 "active_segments": [],
-                "reason": "disabled" if self.retention_segments == 0 else "not checked",
+                "manifest_policy_max_bytes": None,
+                "retained_bytes": None,
+                "reason": "disabled"
+                if self.retention_segments == 0 and self.retention_max_bytes == 0
+                else "not checked",
             },
             "errors": [],
         }
@@ -2137,6 +2274,9 @@ class AuditLog:
                             exists=retention_manifest_exists,
                             raw=retention_manifest_raw,
                             read_error=retention_manifest_read_error,
+                        )
+                        retention_info = self._apply_retention_manifest_size_check(
+                            retention_info
                         )
                     else:
                         retention_info = self._evaluate_retention_manifest(
@@ -2397,7 +2537,9 @@ class AuditLog:
             "history_parse_error": history_parse_error,
             "history_read_error": anchor_history_read_error is not None,
             "retention_manifest_configured": bool(
-                self.retention_segments > 0 or retention_manifest_exists
+                self.retention_segments > 0
+                or self.retention_max_bytes > 0
+                or retention_manifest_exists
             ),
             "retention_manifest_exists": retention_manifest_exists,
             "retention_manifest": parsed_retention_manifest,
