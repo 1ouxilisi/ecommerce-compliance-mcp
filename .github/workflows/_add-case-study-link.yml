@@ -1,0 +1,45 @@
+name: add-case-study-link
+
+on:
+  push:
+    paths:
+      - .github/workflows/_add-case-study-link.yml
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Insert case study link into README
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('README.md')
+          s = p.read_text(encoding='utf-8')
+          url = 'https://1ouxilisi.github.io/case-study-ecommerce.html'
+          if url not in s:
+              block = '> 📄 **一页 Case Study**（问题背景 / 架构 / 可复跑数字 / 30 秒验证）：' + url + '\n'
+              marker = '> 面向智能体与自动化营销流程的前置风险预审工具'
+              idx = s.find(marker)
+              if idx != -1:
+                  end = s.find('\n', idx)
+                  if end != -1:
+                      s = s[:end+1] + '\n' + block + s[end+1:]
+              else:
+                  s = block + '\n' + s
+              p.write_text(s, encoding='utf-8')
+          PY
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "no changes"
+            exit 0
+          fi
+          git commit -m "docs: link the one-page case study from README"
+          git push
