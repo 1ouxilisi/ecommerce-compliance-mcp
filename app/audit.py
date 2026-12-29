@@ -1239,6 +1239,7 @@ class AuditLog:
             "retained_from_seq": None,
             "retained_from_prev_hash": None,
             "active_segments": [],
+            "manifest_policy_segments": None,
             "manifest_policy_max_bytes": None,
             "retained_bytes": None,
             "manifest_policy_max_age_seconds": None,
@@ -1326,6 +1327,13 @@ class AuditLog:
                 return info
             previous_index = index
             parsed_names.append(name)
+        manifest_policy_segments: int | None = None
+        if "policy_segments" in manifest:
+            manifest_policy_segments = manifest.get("policy_segments")
+            if not _is_nonnegative_int(manifest_policy_segments):
+                info["valid"] = False
+                info["reason"] = "retention manifest segment fields malformed"
+                return info
         has_budget_fields = "policy_max_bytes" in manifest or "retained_bytes" in manifest
         manifest_policy_max_bytes: int | None = None
         retained_bytes: int | None = None
@@ -1420,6 +1428,7 @@ class AuditLog:
         info["retained_from_seq"] = int(retained_from_seq)
         info["retained_from_prev_hash"] = str(retained_from_prev_hash)
         info["active_segments"] = parsed_names
+        info["manifest_policy_segments"] = manifest_policy_segments
         info["manifest_policy_max_bytes"] = manifest_policy_max_bytes
         info["retained_bytes"] = retained_bytes
         info["manifest_policy_max_age_seconds"] = manifest_policy_max_age_seconds
@@ -1534,6 +1543,53 @@ class AuditLog:
         if manifest_dir_sync_error is not None:
             raise manifest_dir_sync_error
 
+    def _select_retention_paths(
+        self,
+        segment_paths: list[Path],
+        *,
+        retention_segments: int,
+        retention_max_bytes: int,
+        retention_max_age_seconds: int,
+    ) -> list[Path]:
+        """按段数、字节预算与年龄策略从归档段中选出保留段（最新段始终保留）。"""
+        active_paths = list(segment_paths)
+        if retention_segments > 0 and len(active_paths) > retention_segments:
+            active_paths = active_paths[-retention_segments:]
+        if retention_max_bytes > 0 and active_paths:
+            selected: list[Path] = []
+            selected_bytes = 0
+            for path in reversed(active_paths):
+                try:
+                    size = path.stat().st_size
+                except OSError as exc:
+                    raise OSError(f"audit retention segment stat failed: {exc}") from exc
+                if not selected:
+                    selected.append(path)
+                    selected_bytes += size
+                    continue
+                if selected_bytes + size <= retention_max_bytes:
+                    selected.append(path)
+                    selected_bytes += size
+                    continue
+                break
+            active_paths = list(reversed(selected))
+        if retention_max_age_seconds > 0 and active_paths:
+            cutoff = time.time() - retention_max_age_seconds
+            selected_age: list[Path] = []
+            for path in reversed(active_paths):
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError as exc:
+                    raise OSError(f"audit retention segment stat failed: {exc}") from exc
+                if not selected_age:
+                    selected_age.append(path)
+                    continue
+                if mtime < cutoff:
+                    continue
+                selected_age.append(path)
+            active_paths = list(reversed(selected_age))
+        return active_paths
+
     def _reconcile_retention_locked(self) -> bool:
         """在轮转、启动或发现清单与归档段不一致时更新保留清单并清理旧归档段。"""
         if self.path is None or self.retention_manifest_path is None:
@@ -1558,43 +1614,12 @@ class AuditLog:
             if manifest_exists and existing_names:
                 raise OSError("retention manifest active segments are missing on disk")
             return False
-        active_paths = list(segment_paths)
-        if self.retention_segments > 0 and len(active_paths) > self.retention_segments:
-            active_paths = active_paths[-self.retention_segments :]
-        if self.retention_max_bytes > 0 and active_paths:
-            selected: list[Path] = []
-            selected_bytes = 0
-            for path in reversed(active_paths):
-                try:
-                    size = path.stat().st_size
-                except OSError as exc:
-                    raise OSError(f"audit retention segment stat failed: {exc}") from exc
-                if not selected:
-                    selected.append(path)
-                    selected_bytes += size
-                    continue
-                if selected_bytes + size <= self.retention_max_bytes:
-                    selected.append(path)
-                    selected_bytes += size
-                    continue
-                break
-            active_paths = list(reversed(selected))
-        if self.retention_max_age_seconds > 0 and active_paths:
-            cutoff = time.time() - self.retention_max_age_seconds
-            selected_age: list[Path] = []
-            for path in reversed(active_paths):
-                try:
-                    mtime = path.stat().st_mtime
-                except OSError as exc:
-                    raise OSError(f"audit retention segment stat failed: {exc}") from exc
-                if not selected_age:
-                    selected_age.append(path)
-                    continue
-                if mtime < cutoff:
-                    continue
-                selected_age.append(path)
-            active_paths = list(reversed(selected_age))
-        keep_paths = active_paths
+        keep_paths = self._select_retention_paths(
+            segment_paths,
+            retention_segments=self.retention_segments,
+            retention_max_bytes=self.retention_max_bytes,
+            retention_max_age_seconds=self.retention_max_age_seconds,
+        )
         if not keep_paths:
             return False
         keep_names = {path.name for path in keep_paths}
@@ -1614,6 +1639,7 @@ class AuditLog:
             or info is None
             or bool(prune_paths)
             or info.get("active_segments") != keep_name_list
+            or info.get("manifest_policy_segments") != self.retention_segments
             or info.get("manifest_policy_max_bytes") != self.retention_max_bytes
             or info.get("retained_bytes") != retained_bytes
             or info.get("manifest_policy_max_age_seconds")
@@ -1629,6 +1655,7 @@ class AuditLog:
             "retained_from_seq": baseline_seq,
             "retained_from_prev_hash": baseline_prev_hash,
             "active_segments": keep_name_list,
+            "policy_segments": self.retention_segments,
             "policy_max_bytes": self.retention_max_bytes,
             "retained_bytes": retained_bytes,
             "policy_max_age_seconds": self.retention_max_age_seconds,
@@ -1662,6 +1689,268 @@ class AuditLog:
                 self.retention_pruned_segments += removed
                 self.retention_pruned_bytes += removed_bytes
         return True
+
+    def _retention_plan_locked(
+        self,
+        *,
+        retention_segments: int,
+        retention_max_bytes: int,
+        retention_max_age_seconds: int,
+    ) -> dict[str, Any]:
+        """在锁内计算只读保留计划；不写清单、不删除归档段。"""
+        assert self.path is not None
+        assert self.retention_manifest_path is not None
+        own_policy_enabled = bool(
+            retention_segments > 0
+            or retention_max_bytes > 0
+            or retention_max_age_seconds > 0
+        )
+        result: dict[str, Any] = {
+            "available": False,
+            "reason": "unknown",
+            "manifest_exists": False,
+            "manifest_valid": None,
+            "manifest_reason": "not checked",
+            "manifest_update_required": False,
+            "manifest_changed_fields": [],
+            "disk_segments": [],
+            "active_segments": [],
+            "keep_segments": [],
+            "prune_segments": [],
+            "retained_bytes": 0,
+            "prune_bytes": 0,
+            "current_retained_bytes": None,
+            "retained_from_seq": None,
+            "retained_from_prev_hash": None,
+            "over_budget": False,
+            "over_age": False,
+        }
+        manifest_exists = self.retention_manifest_path.exists()
+        result["manifest_exists"] = manifest_exists
+        existing_names: list[str] = []
+        info: dict[str, Any] | None = None
+        if manifest_exists:
+            info = self._load_retention_manifest_info_locked()
+            result["manifest_valid"] = info.get("valid")
+            result["manifest_reason"] = info.get("reason")
+            result["current_retained_bytes"] = info.get("retained_bytes")
+            if info.get("valid") is not True:
+                result["reason"] = (
+                    f"retention manifest invalid: {info.get('reason') or 'unknown error'}"
+                )
+                return result
+            existing_names = list(info.get("active_segments") or [])
+            result["active_segments"] = existing_names
+            for name in existing_names:
+                if not self.path.with_name(name).exists():
+                    result["reason"] = f"retention manifest active segment missing: {name}"
+                    return result
+        else:
+            result["manifest_valid"] = True if own_policy_enabled else None
+            result["manifest_reason"] = "not created yet" if own_policy_enabled else "disabled"
+        segment_paths = self._segment_paths()
+        result["disk_segments"] = [path.name for path in segment_paths]
+        if not segment_paths:
+            if manifest_exists and existing_names:
+                result["reason"] = "retention manifest active segments are missing on disk"
+                return result
+            result["available"] = True
+            result["reason"] = "ok"
+            return result
+        keep_paths = self._select_retention_paths(
+            segment_paths,
+            retention_segments=retention_segments,
+            retention_max_bytes=retention_max_bytes,
+            retention_max_age_seconds=retention_max_age_seconds,
+        )
+        if not keep_paths:
+            result["reason"] = "no retention segments selected"
+            return result
+        keep_names = {path.name for path in keep_paths}
+        prune_paths = [path for path in segment_paths if path.name not in keep_names]
+        keep_bytes = 0
+        for path in keep_paths:
+            try:
+                keep_bytes += path.stat().st_size
+            except OSError as exc:
+                raise OSError(f"audit retention segment stat failed: {exc}") from exc
+        prune_bytes = 0
+        for path in prune_paths:
+            try:
+                prune_bytes += path.stat().st_size
+            except OSError as exc:
+                raise OSError(f"audit retention segment stat failed: {exc}") from exc
+        first_entry = self._first_chained_entry(keep_paths[0])
+        baseline_seq = int(first_entry["seq"])
+        baseline_prev_hash = str(first_entry["prev_hash"])
+        over_age = False
+        if retention_max_age_seconds > 0:
+            try:
+                newest_mtime = segment_paths[-1].stat().st_mtime
+            except OSError as exc:
+                raise OSError(f"audit retention segment stat failed: {exc}") from exc
+            over_age = (time.time() - newest_mtime) > retention_max_age_seconds
+        over_budget = bool(
+            retention_max_bytes > 0 and keep_bytes > retention_max_bytes
+        )
+        changed_fields: list[str] = []
+        keep_name_list = [path.name for path in keep_paths]
+        if manifest_exists:
+            if prune_paths:
+                changed_fields.append("prune_segments")
+            if info is not None:
+                if info.get("active_segments") != keep_name_list:
+                    changed_fields.append("active_segments")
+                if info.get("manifest_policy_segments") != retention_segments:
+                    changed_fields.append("policy_segments")
+                if info.get("manifest_policy_max_bytes") != retention_max_bytes:
+                    changed_fields.append("policy_max_bytes")
+                if info.get("retained_bytes") != keep_bytes:
+                    changed_fields.append("retained_bytes")
+                if info.get("manifest_policy_max_age_seconds") != retention_max_age_seconds:
+                    changed_fields.append("policy_max_age_seconds")
+                if info.get("retained_from_seq") != baseline_seq:
+                    changed_fields.append("retained_from_seq")
+                if info.get("retained_from_prev_hash") != baseline_prev_hash:
+                    changed_fields.append("retained_from_prev_hash")
+        elif own_policy_enabled:
+            changed_fields.append("manifest_created")
+        result.update(
+            {
+                "available": True,
+                "reason": "ok",
+                "manifest_update_required": bool(changed_fields),
+                "manifest_changed_fields": changed_fields,
+                "keep_segments": keep_name_list,
+                "prune_segments": [path.name for path in prune_paths],
+                "retained_bytes": keep_bytes,
+                "prune_bytes": prune_bytes,
+                "retained_from_seq": baseline_seq,
+                "retained_from_prev_hash": baseline_prev_hash,
+                "over_budget": over_budget,
+                "over_age": over_age,
+            }
+        )
+        return result
+
+    def retention_plan(
+        self,
+        *,
+        segments: int | None = None,
+        max_bytes: int | None = None,
+        max_age_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """只读预览当前或候选保留策略将保留/清理哪些归档段及是否改写清单。"""
+
+        def _resolve(label: str, override: int | None, current: int) -> int:
+            if override is None:
+                return current
+            if isinstance(override, bool) or not isinstance(override, int) or override < 0:
+                raise ValueError(f"{label} must be a non-negative integer")
+            return override
+
+        effective_segments = _resolve("segments", segments, self.retention_segments)
+        effective_max_bytes = _resolve("max_bytes", max_bytes, self.retention_max_bytes)
+        effective_max_age_seconds = _resolve(
+            "max_age_seconds", max_age_seconds, self.retention_max_age_seconds
+        )
+        if effective_max_bytes > 0 and self.max_bytes <= 0:
+            raise ValueError("AUDIT_RETENTION_MAX_BYTES requires AUDIT_MAX_BYTES > 0")
+        if effective_max_bytes > 0 and effective_max_bytes < self.max_bytes:
+            raise ValueError(
+                "AUDIT_RETENTION_MAX_BYTES must be at least AUDIT_MAX_BYTES"
+            )
+        if effective_max_age_seconds > 0 and self.max_bytes <= 0:
+            raise ValueError(
+                "AUDIT_RETENTION_MAX_AGE_SECONDS requires AUDIT_MAX_BYTES > 0"
+            )
+        current_policy = {
+            "segments": self.retention_segments,
+            "max_bytes": self.retention_max_bytes,
+            "max_age_seconds": self.retention_max_age_seconds,
+            "enabled": self._retention_policy_enabled(),
+        }
+        effective_policy = {
+            "segments": effective_segments,
+            "max_bytes": effective_max_bytes,
+            "max_age_seconds": effective_max_age_seconds,
+            "enabled": bool(
+                effective_segments > 0
+                or effective_max_bytes > 0
+                or effective_max_age_seconds > 0
+            ),
+        }
+        overrides: dict[str, int] = {}
+        if segments is not None:
+            overrides["segments"] = effective_segments
+        if max_bytes is not None:
+            overrides["max_bytes"] = effective_max_bytes
+        if max_age_seconds is not None:
+            overrides["max_age_seconds"] = effective_max_age_seconds
+        planned: dict[str, Any] = {
+            "available": False,
+            "reason": "audit path not configured",
+            "manifest_exists": False,
+            "manifest_valid": None,
+            "manifest_reason": "audit path not configured",
+            "manifest_update_required": False,
+            "manifest_changed_fields": [],
+            "disk_segments": [],
+            "active_segments": [],
+            "keep_segments": [],
+            "prune_segments": [],
+            "retained_bytes": 0,
+            "prune_bytes": 0,
+            "current_retained_bytes": None,
+            "retained_from_seq": None,
+            "retained_from_prev_hash": None,
+            "over_budget": False,
+            "over_age": False,
+        }
+        if self.path is None or self.retention_manifest_path is None or self._lock_path is None:
+            pass
+        elif self.retention_error and "conflicts with" in self.retention_error:
+            planned["reason"] = self.retention_error
+        else:
+            try:
+                with self._lock:
+                    with _interprocess_lock(self._lock_path):
+                        planned = self._retention_plan_locked(
+                            retention_segments=effective_segments,
+                            retention_max_bytes=effective_max_bytes,
+                            retention_max_age_seconds=effective_max_age_seconds,
+                        )
+            except (OSError, ValueError) as exc:
+                planned = {
+                    **planned,
+                    "available": False,
+                    "reason": str(exc),
+                }
+        return {
+            "generated_at": utc_now(),
+            "available": planned["available"],
+            "reason": planned["reason"],
+            "current_policy": current_policy,
+            "policy": effective_policy,
+            "overrides": overrides,
+            "audit_max_bytes": self.max_bytes,
+            "manifest_exists": planned["manifest_exists"],
+            "manifest_valid": planned["manifest_valid"],
+            "manifest_reason": planned["manifest_reason"],
+            "manifest_update_required": planned["manifest_update_required"],
+            "manifest_changed_fields": planned["manifest_changed_fields"],
+            "disk_segments": planned["disk_segments"],
+            "active_segments": planned["active_segments"],
+            "keep_segments": planned["keep_segments"],
+            "prune_segments": planned["prune_segments"],
+            "retained_bytes": planned["retained_bytes"],
+            "prune_bytes": planned["prune_bytes"],
+            "current_retained_bytes": planned["current_retained_bytes"],
+            "retained_from_seq": planned["retained_from_seq"],
+            "retained_from_prev_hash": planned["retained_from_prev_hash"],
+            "over_budget": planned["over_budget"],
+            "over_age": planned["over_age"],
+        }
 
     def _ensure_retention_consistent_locked(self) -> None:
         """写入前确认保留清单有效，并在轮转失败遗留未登记归档段时自动收敛。"""
@@ -2321,6 +2610,7 @@ class AuditLog:
                 "retained_from_seq": None,
                 "retained_from_prev_hash": None,
                 "active_segments": [],
+                "manifest_policy_segments": None,
                 "manifest_policy_max_bytes": None,
                 "retained_bytes": None,
                 "manifest_policy_max_age_seconds": None,

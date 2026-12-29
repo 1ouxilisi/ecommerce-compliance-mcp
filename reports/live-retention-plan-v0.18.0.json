@@ -1,0 +1,104 @@
+{
+  "version": "0.18.0",
+  "generated_at": "2026-12-29T15:30:42Z",
+  "passed": true,
+  "passed_count": 19,
+  "total_count": 19,
+  "checks": [
+    {
+      "name": "production_stack_v0_18_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.18.0 mcp_image=ecommerce-compliance-mcp:0.18.0-mcp"
+    },
+    {
+      "name": "production_retention_defaults_disabled",
+      "passed": true,
+      "detail": "manifest_exists=False startup_checked=True healthy=True"
+    },
+    {
+      "name": "production_retention_plan_readonly_and_invalid_params",
+      "passed": true,
+      "detail": "default_available=True candidate_segments=1 bad_budget=200/1002 bad_negative=200/1002"
+    },
+    {
+      "name": "temp_initial_disabled_plan_empty",
+      "passed": true,
+      "detail": "healthy=True plan_available=True noauth=401/1004"
+    },
+    {
+      "name": "temp_creates_archive_segments_without_retention",
+      "passed": true,
+      "detail": "records=42 archives=6 manifest_exists=False"
+    },
+    {
+      "name": "temp_preview_segments_2_before_manifest_readonly",
+      "passed": true,
+      "detail": "keep=['audit.jsonl.00000005', 'audit.jsonl.00000006'] prune=['audit.jsonl.00000001', 'audit.jsonl.00000002', 'audit.jsonl.00000003', 'audit.jsonl.00000004'] baseline=25 readonly=True"
+    },
+    {
+      "name": "temp_preview_segments_1_and_max_bytes_readonly",
+      "passed": true,
+      "detail": "segments1_keep=['audit.jsonl.00000006'] budget=7222 bytes_keep=['audit.jsonl.00000005', 'audit.jsonl.00000006']"
+    },
+    {
+      "name": "startup_segment_tighten_matches_plan_and_binds_policy_segments",
+      "passed": true,
+      "detail": "pruned=4 pruned_bytes=14436 active=2 policy_segments=2 baseline=25"
+    },
+    {
+      "name": "plan_current_policy_no_changes",
+      "passed": true,
+      "detail": "keep=['audit.jsonl.00000005', 'audit.jsonl.00000006'] changed=[]"
+    },
+    {
+      "name": "plan_candidate_segments_1_reports_manifest_changes_without_side_effects",
+      "passed": true,
+      "detail": "changed=['active_segments', 'policy_segments', 'prune_segments', 'retained_bytes', 'retained_from_prev_hash', 'retained_from_seq'] keep=['audit.jsonl.00000006'] prune=['audit.jsonl.00000005']"
+    },
+    {
+      "name": "api_verify_binds_manifest_policy_segments",
+      "passed": true,
+      "detail": "first_seq=25 last_seq=42 policy_segments=2"
+    },
+    {
+      "name": "offline_bundle_and_stream_verify_policy_segments",
+      "passed": true,
+      "detail": "bundle_rc=0 bundle_policy=2 stream_rc=0 stream_policy=2"
+    },
+    {
+      "name": "offline_verify_detects_tampered_manifest_policy_segments",
+      "passed": true,
+      "detail": "rc=1 errors=['manifest retention mismatch with retention_manifest evidence: policy_segments', 'retention manifest signature invalid']"
+    },
+    {
+      "name": "write_after_segment_tighten_continues_chain",
+      "passed": true,
+      "detail": "last_seq=43 active=['audit.jsonl.00000006', 'audit.jsonl.00000007'] policy_segments=2"
+    },
+    {
+      "name": "plan_candidate_age_preview_over_age_without_side_effects",
+      "passed": true,
+      "detail": "keep=['audit.jsonl.00000007'] prune=['audit.jsonl.00000006'] over_age=True"
+    },
+    {
+      "name": "legacy_v017_manifest_accepted_and_auto_upgraded_on_restart",
+      "passed": true,
+      "detail": "manifest_updated=True pruned=0 policy_segments=2"
+    },
+    {
+      "name": "verify_after_legacy_manifest_upgrade",
+      "passed": true,
+      "detail": "valid=True manifest_policy_segments=2"
+    },
+    {
+      "name": "startup_rejects_manifest_policy_segments_malformed",
+      "passed": true,
+      "detail": "rc=3 tail=ERROR:    Application startup failed. Exiting."
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy",
+      "passed": true,
+      "detail": "sha256=c6f34599dfacf1d9 health=ok"
+    }
+  ]
+}

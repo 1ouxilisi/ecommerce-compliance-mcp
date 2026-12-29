@@ -831,6 +831,33 @@ async def audit_verify(request: Request) -> Any:
     }
 
 
+@app.get("/api/v1/audit/retention/plan")
+async def audit_retention_plan(
+    request: Request,
+    segments: int | None = Query(default=None, ge=0),
+    max_bytes: int | None = Query(default=None, ge=0),
+    max_age_seconds: int | None = Query(default=None, ge=0),
+) -> Any:
+    """只读预览当前或候选审计保留策略的保留/清理计划；多租户模式下仅 admin 可调用。"""
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
+    audit: AuditLog = request.app.state.audit
+    try:
+        data = audit.retention_plan(
+            segments=segments,
+            max_bytes=max_bytes,
+            max_age_seconds=max_age_seconds,
+        )
+    except ValueError as exc:
+        return error_response(1002, str(exc))
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": data,
+    }
+
+
 @app.get("/api/v1/audit/export")
 async def audit_export(request: Request) -> Any:
     """导出完整审计证据包（含带签名 manifest 与全部条目）；多租户模式下仅 admin 可调用。"""

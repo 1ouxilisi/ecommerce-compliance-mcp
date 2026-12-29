@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.17.0",
+            "APP_VERSION=0.18.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.17.0", "版本 0.17.0")
+        assert_true(health["service_version"] == "0.18.0", "版本 0.18.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -412,6 +412,22 @@ def main() -> int:
         assert_true(
             audit_status["records_written"] == 2 and audit_status["write_failures"] == 0,
             "审计写入计数 2 且无失败",
+        )
+        status, body = get_json(
+            f"{base}/api/v1/audit/retention/plan",
+            api_key=API_KEY,
+        )
+        plan_data = body.get("data") if isinstance(body, dict) else None
+        assert_true(
+            status == 200
+            and body["code"] == 0
+            and isinstance(plan_data, dict)
+            and plan_data["available"] is True
+            and plan_data["manifest_exists"] is False
+            and plan_data["keep_segments"] == plan_data["disk_segments"]
+            and plan_data["prune_segments"] == []
+            and plan_data["manifest_update_required"] is False,
+            "只读审计保留计划预览接口可用且默认无归档段",
         )
         assert_true(
             audit_status["anchor_writes"] == 2 and audit_status["anchor_failures"] == 0,
@@ -1219,7 +1235,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.17.0", "MCP 版本 0.17.0")
+            assert_true(mcp_ready["service_version"] == "0.18.0", "MCP 版本 0.18.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

@@ -3,12 +3,6 @@
 ARG PYTHON_VERSION=3.12
 FROM python:${PYTHON_VERSION}-slim AS base
 
-ARG APP_VERSION=0.17.0
-LABEL org.opencontainers.image.title="ecommerce-compliance-mcp" \
-      org.opencontainers.image.description="电商直播话术合规校验 REST API 与 MCP 服务" \
-      org.opencontainers.image.version="${APP_VERSION}" \
-      org.opencontainers.image.licenses="Proprietary"
-
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -30,6 +24,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=app:app app ./app
 COPY --chown=app:app rules ./rules
+
+# 版本号放在依赖安装与业务代码复制之后，避免仅版本变更导致 pip 依赖层缓存失效
+ARG APP_VERSION=0.18.0
+LABEL org.opencontainers.image.title="ecommerce-compliance-mcp" \
+      org.opencontainers.image.description="电商直播话术合规校验 REST API 与 MCP 服务" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.licenses="Proprietary"
 
 USER app
 

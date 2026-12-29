@@ -6,8 +6,8 @@ services:
       context: .
       target: api
       args:
-        APP_VERSION: "0.17.0"
-    image: ecommerce-compliance-mcp:0.17.0
+        APP_VERSION: "0.18.0"
+    image: ecommerce-compliance-mcp:0.18.0
     ports:
       - "127.0.0.1:8000:8000"
     environment:
@@ -65,8 +65,8 @@ services:
       context: .
       target: mcp
       args:
-        APP_VERSION: "0.17.0"
-    image: ecommerce-compliance-mcp:0.17.0-mcp
+        APP_VERSION: "0.18.0"
+    image: ecommerce-compliance-mcp:0.18.0-mcp
     ports:
       - "127.0.0.1:8001:8001"
     environment:

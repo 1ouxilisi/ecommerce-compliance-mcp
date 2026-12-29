@@ -409,6 +409,32 @@ def main(argv: list[str] | None = None) -> int:
         f"retention_pruned_segments={(audit_status or {}).get('retention_pruned_segments')}",
     )
 
+    status, _, raw = call(
+        args.api_base, "/api/v1/audit/retention/plan?segments=1", headers=auth_headers
+    )
+    body = _json_body(raw) or {}
+    plan_data = body.get("data") if isinstance(body, dict) else None
+    add(
+        "audit_retention_plan",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(plan_data, dict)
+        and plan_data.get("available") is True
+        and isinstance(plan_data.get("current_policy"), dict)
+        and (plan_data.get("current_policy") or {}).get("segments") == 0
+        and isinstance(plan_data.get("policy"), dict)
+        and (plan_data.get("policy") or {}).get("segments") == 1
+        and plan_data.get("overrides") == {"segments": 1}
+        and plan_data.get("keep_segments") == []
+        and plan_data.get("prune_segments") == []
+        and plan_data.get("manifest_update_required") is False,
+        status,
+        f"available={(plan_data or {}).get('available')} "
+        f"policy_segments={((plan_data or {}).get('policy') or {}).get('segments')} "
+        f"keep={(plan_data or {}).get('keep_segments')} "
+        f"prune={(plan_data or {}).get('prune_segments')}",
+    )
+
     if not args.skip_mcp:
         mcp_gateway_headers = {"Authorization": f"Bearer {mcp_token}"}
         status, _, raw = call(args.mcp_base, "/healthz", headers=mcp_gateway_headers)
