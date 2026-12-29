@@ -187,7 +187,15 @@ def test_api_key_store_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="valid JSON"):
         ApiKeyStore.from_env()
 
-    monkeypatch.setenv("API_KEYS", json.dumps([{"key": "a", "tenant": "t1"}, {"key": "b", "tenant": "t1"}]))
+    monkeypatch.setenv(
+        "API_KEYS",
+        json.dumps(
+            [
+                {"key": "a", "tenant": "t1"},
+                {"key": "b", "tenant": "t1", "rate_limit": 3},
+            ]
+        ),
+    )
     with pytest.raises(ValueError, match="tenant is duplicated"):
         ApiKeyStore.from_env()
 

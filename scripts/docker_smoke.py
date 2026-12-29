@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.9.0",
+            "APP_VERSION=0.10.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.9.0", "版本 0.9.0")
+        assert_true(health["service_version"] == "0.10.0", "版本 0.10.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -283,7 +283,9 @@ def main() -> int:
         assert_true(
             health["auth"]["source"] == "env"
             and health["auth"]["healthy"] is True
-            and health["auth"]["keys"] == 1,
+            and health["auth"]["keys"] == 1
+            and health["auth"]["active"] == 1
+            and health["auth"]["expired"] == 0,
             "healthz API Key 存储状态健康",
         )
         ready = wait_http(f"{base}/readyz")
@@ -422,6 +424,8 @@ def main() -> int:
             and "ecommerce_compliance_auth_healthy 1" in metrics_text
             and "ecommerce_compliance_auth_file_configured 0" in metrics_text
             and "ecommerce_compliance_auth_keys 1" in metrics_text
+            and "ecommerce_compliance_auth_active_keys 1" in metrics_text
+            and "ecommerce_compliance_auth_expired_keys 0" in metrics_text
             and "ecommerce_compliance_auth_reloads_total 0" in metrics_text
             and "ecommerce_compliance_auth_reload_errors_total 0" in metrics_text
             and "ecommerce_compliance_auth_store_errors_total 0" in metrics_text,
@@ -1125,7 +1129,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.9.0", "MCP 版本 0.9.0")
+            assert_true(mcp_ready["service_version"] == "0.10.0", "MCP 版本 0.10.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"
@@ -1143,7 +1147,9 @@ def main() -> int:
                 "MCP /healthz SQLite 限流状态健康",
             )
             assert_true(
-                mcp_health["auth"]["healthy"] is True,
+                mcp_health["auth"]["healthy"] is True
+            and mcp_health["auth"]["active"] + mcp_health["auth"]["expired"]
+            == mcp_health["auth"]["keys"],
                 "MCP /healthz API Key 存储状态健康",
             )
         else:

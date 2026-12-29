@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.9.0
+# 电商直播话术合规校验服务 · 接口契约 v0.10.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -10,11 +10,11 @@
 - 文本长度上限：5000 字符（`MAX_TEXT_LENGTH` 可配置，超出返回 1001）
 - 限流：单实例默认 10 次/分钟；启用多租户后按 `tenant` 计数，未启用时按客户端 IP；`RATE_LIMIT_PER_MINUTE` 全局调整，`API_KEYS[].rate_limit` 按租户覆盖，`0` 关闭
 - 限流存储：`RATE_LIMIT_BACKEND=memory`（默认，单进程内存）或 `sqlite`（`RATE_LIMIT_DB_PATH` 必填，`RATE_LIMIT_BUSY_TIMEOUT_MS` 默认 5000），SQLite 模式可跨 API/MCP 进程与重启共享滑动窗口；存储不可用时失败关闭返回 HTTP 503 / code `1008`（`msg="rate limit unavailable"`）
-- 鉴权：配置 `API_KEY`、`API_KEYS` 或 `API_KEYS_FILE` 后需带请求头 `X-API-Key`，未配置不校验；`API_KEYS_FILE` 支持原子替换热重载，加载失败时失败关闭返回 HTTP 503 / code `1009`（`msg="auth store unavailable"`）
+- 鉴权：配置 `API_KEY`、`API_KEYS` 或 `API_KEYS_FILE` 后需带请求头 `X-API-Key`，未配置不校验；`API_KEYS_FILE` 支持原子替换热重载，加载失败时失败关闭返回 HTTP 503 / code `1009`（`msg="auth store unavailable"`）；v0.10.0 起同一租户可配置多条 key 重叠轮换（`role`/`rate_limit` 必须一致，共享限流配额），可选 `expires_at`（UTC ISO-8601）到期后该 key 自动返回 401 / code `1004`
 - 请求体上限：默认 `1048576` 字节（`MAX_REQUEST_BYTES` 可配置），超限返回 HTTP 413 / code `1007`
 - 通用响应头：`X-Request-ID`（客户端可透传合法 ID，否则服务生成）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`；`/api/*` 响应带 `Cache-Control: no-store`
 - 探针：`GET /healthz` 进程存活与依赖摘要（含 `audit`、`rate_limit` 与 `auth` 概要）；`GET /readyz` 仅在规则、审计、限流与鉴权存储均健康时返回 200 且 `status="ready"`，否则返回 503 且 `status="not_ready"`，供容器与负载均衡摘流
-- 指标：`GET /metrics` 暴露请求总数、5xx 错误、按状态码响应计数 `ecommerce_compliance_http_responses_total{status}`、in-flight、延迟直方图、审计状态指标、限流指标（`ecommerce_compliance_rate_limit_backend_info{backend}`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_rejections_total`、`ecommerce_compliance_rate_limit_store_errors_total`）与 API Key 存储指标（`ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_source_info{source}`、`ecommerce_compliance_auth_file_configured`、`ecommerce_compliance_auth_keys`、`ecommerce_compliance_auth_reloads_total`、`ecommerce_compliance_auth_reload_errors_total`、`ecommerce_compliance_auth_store_errors_total`）；鉴权规则与 `/metrics` 原有约定一致
+- 指标：`GET /metrics` 暴露请求总数、5xx 错误、按状态码响应计数 `ecommerce_compliance_http_responses_total{status}`、in-flight、延迟直方图、审计状态指标、限流指标（`ecommerce_compliance_rate_limit_backend_info{backend}`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_rejections_total`、`ecommerce_compliance_rate_limit_store_errors_total`）与 API Key 存储指标（`ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_source_info{source}`、`ecommerce_compliance_auth_file_configured`、`ecommerce_compliance_auth_keys`、`ecommerce_compliance_auth_active_keys`、`ecommerce_compliance_auth_expired_keys`、`ecommerce_compliance_auth_reloads_total`、`ecommerce_compliance_auth_reload_errors_total`、`ecommerce_compliance_auth_store_errors_total`）；鉴权规则与 `/metrics` 原有约定一致
 
 请求体：
 
@@ -198,11 +198,14 @@
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `key` | 是 | 请求头 `X-API-Key` 密钥；不可重复 |
-| `tenant` | 否 | 租户标识，默认 `key-<sha256前8位>`；规则 `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`，不可重复 |
+| `tenant` | 否 | 租户标识，默认 `key-<sha256前8位>`；规则 `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`；同租户允许多条 key（用于重叠轮换），但其 `role` 与 `rate_limit` 必须完全一致，否则配置校验失败 |
 | `role` | 否 | `tenant`（默认）或 `admin`；`admin` 可查看全部租户审计数据（摘要、明细、完整性校验） |
-| `rate_limit` | 否 | 该租户每分钟请求数，非负整数，`0` 不限流；缺省用全局值 |
+| `rate_limit` | 否 | 该租户每分钟请求数，非负整数，`0` 不限流；缺省用全局值；同租户多条 key 共享同一限流桶 |
+| `expires_at` | 否 | 可选 UTC ISO-8601 时间戳（`Z` 或 `+00:00`，如 `2027-01-01T00:00:00Z`）；到达该时刻起该 key 认证返回 401 / code `1004`，但配置仍可保留在文件中；格式非法（非 UTC 偏移、缺时区、日期不存在等）时启动/重载校验失败并沿用失败关闭 |
 
 旧 `API_KEY` 保持兼容：映射为 `tenant="default"`、`role="admin"` 的密钥；若 `API_KEYS` 已占用 `default` 租户或包含同一 key，则忽略旧 key。配置非法时服务启动失败（快速暴露错误配置）。密钥比较使用常量时间比较，响应与审计中不返回原始 key。
+
+v0.10.0 起支持**同租户多密钥重叠轮换**与**密钥过期**：同一租户可在 `API_KEYS`/`API_KEYS_FILE` 中同时保留旧 key 与新 key（`role` 与 `rate_limit` 必须一致），两条 key 均可通过认证、共享 `tenant:<tenant>` / `mcp:tenant:<tenant>` 限流配额，审计记录仍以各自 `key_id`（sha256 前 8 位）区分；给旧 key 设置 `expires_at` 后，无需再次改写文件，到达过期时刻即自动拒绝（常量时间比较后按当前 UTC 时间判断，过期 key 返回 401 / code `1004` / 与无效 key 相同错误文案，不泄露 key 是否存在或何时过期）；随后把旧 key 从文件移除即可完成轮换。`/healthz` 与 MCP `/healthz` 的 `auth` 字段在原有字段外增加 `active`（未过期 key 数）与 `expired`（已过期 key 数），`keys` 为加载到的总条目数；当存储已启用且全部 key 过期时 `healthy=false`、`/healthz` 标记 `degraded`、`/readyz` 返回 503 `checks.auth=failed`；生产启动校验会拒绝没有任何未过期 key 的配置（`API key store has no active (non-expired) keys`）。`/metrics` 同步新增 `ecommerce_compliance_auth_active_keys` 与 `ecommerce_compliance_auth_expired_keys` 两个 gauge，原 `ecommerce_compliance_auth_keys` 表示加载到的总条目数。
 
 v0.9.0 起支持 `API_KEYS_FILE` 密钥文件热重载：文件内容是与 `API_KEYS` 相同的 JSON 数组，必须为非空数组；**设置 `API_KEYS_FILE` 后完全替代 `API_KEY` 与 `API_KEYS`**（不叠加，避免旧密钥在轮换后继续有效）。服务在每次鉴权请求与探针访问时按文件 stat 指纹（设备/inode/mtime/ctime/大小）检测变化；建议使用“写临时文件 → 原子 rename”的方式替换文件，API 与 MCP 各自在下次请求时自动加载新快照，无需重启即可完成密钥轮换或撤销。启动时文件缺失、不可读、非 UTF-8、非法 JSON、字段校验失败或数组为空会导致启动失败；运行期出现同类错误或文件被删除时**认证失败关闭**（不使用旧密钥继续放行）：REST 返回 HTTP 503 / code `1009` / `msg="auth store unavailable"`，MCP HTTP `/mcp` 返回 HTTP 503 / JSON-RPC error `-32010`，MCP 工具层抛出 `auth store unavailable` 并写入审计 `code=1009`/`status=503`。运行期坏文件不重复累计失败重载计数（同一文件快照只计一次），恢复为合法文件后自动恢复；`/healthz` 的 `auth` 字段返回 `source`（`file`/`env`/`none`）、`enabled`、`healthy`、`file_configured`、`keys`、`generation`（文件内容 sha256 前 12 位）、`reloads`、`reload_errors`、`last_error`（脱敏，不含 key 与路径）。文件模式为单机/共享卷机制，不提供跨主机配置中心语义。
 
@@ -1029,6 +1032,7 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.10.0` 同租户多密钥重叠轮换与密钥过期：`API_KEYS` / `API_KEYS_FILE` 允许同一 `tenant` 多条 key（`role` 与 `rate_limit` 必须一致，共享租户限流桶，审计按 `key_id` 区分），新增可选 `expires_at`（严格 UTC ISO-8601，到期后该 key 返回 401 / code `1004`，无需修改文件即可自动失效）；`/healthz` 的 `auth` 概要新增 `active`/`expired` 计数，全部 key 过期时 `healthy=false`、`/healthz` 降级、`/readyz` 返回 503 `checks.auth=failed`；`/metrics` 新增 `ecommerce_compliance_auth_active_keys` 与 `ecommerce_compliance_auth_expired_keys`；生产启动校验拒绝无未过期 key 的配置。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.9.0` API Key 文件热重载与零停机轮换：新增 `API_KEYS_FILE`（格式同 `API_KEYS` 的非空 JSON 数组，完全替代 `API_KEY` / `API_KEYS`），按文件 stat 指纹检测原子替换并热加载，API 与 MCP 无需重启即可轮换/撤销密钥；文件缺失、不可读、非法 JSON、校验失败或数组为空时失败关闭，REST 返回 HTTP 503 / code `1009`（MCP 工具层 `auth store unavailable`，MCP HTTP 返回 503 / JSON-RPC `-32010`）；`/healthz` 增加 `auth` 概要（`source`/`healthy`/`keys`/`generation`/`reloads`/`reload_errors`/`last_error`），`/readyz` 的 `checks` 增加 `auth`，`/metrics` 新增 `ecommerce_compliance_auth_*` 指标；生产配置校验增加 API Key 存储健康检查。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.8.0` 共享持久限流与限流可观测性：新增可选 SQLite 滑动窗口后端（`RATE_LIMIT_BACKEND=sqlite`、`RATE_LIMIT_DB_PATH`、`RATE_LIMIT_BUSY_TIMEOUT_MS`），支持 API/MCP 跨进程与重启共享配额；SQLite 不可用时失败关闭返回 503 / code `1008` 并记审计（MCP 报 `rate limit unavailable`）；API/MCP `/healthz` 与 `/readyz` 增加 `rate_limit` 健康检查，生产启动校验拒绝不健康存储；`/metrics` 新增限流后端信息、健康、拒绝计数与存储错误计数四项指标。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.7.0` 生产观测与入口加固：`/metrics` 新增 `ecommerce_compliance_http_responses_total{status}` 按状态码 HTTP 响应计数；MCP HTTP 传输新增无鉴权 `/healthz`、`/readyz` 探针（返回规则与审计检查结果，未就绪返回 503），MCP 容器健康检查改走 `/readyz`；API/MCP Uvicorn 关闭默认 `Server` 头，API 关闭重复访问日志，限制并发 200、keep-alive 5s 与优雅关闭 30s（MCP 支持 `SERVER_LIMIT_CONCURRENCY`/`SERVER_KEEPALIVE_TIMEOUT`/`SERVER_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖）；Caddy 入口增加 2MB 请求体上限、读头 10s/空闲 2m 与后端连接超时；新增 GitHub Actions CI 与版本一致性测试。检测规则、REST/MCP 业务字段与审计链格式保持不变。

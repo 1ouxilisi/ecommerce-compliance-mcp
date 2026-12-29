@@ -114,8 +114,16 @@ def _validate_production_config() -> None:
     key_store = _get_store()
     if not key_store.enabled:
         errors.append("API_KEY, API_KEYS or API_KEYS_FILE is required")
-    elif not bool(key_store.health().get("healthy", True)):
-        errors.append("API key store is unhealthy")
+    else:
+        key_store_health = key_store.health()
+        if not bool(key_store_health.get("healthy", True)):
+            if (
+                int(key_store_health.get("active", 1)) == 0
+                and int(key_store_health.get("expired", 0)) > 0
+            ):
+                errors.append("API key store has no active (non-expired) keys")
+            else:
+                errors.append("API key store is unhealthy")
     if not _env_bool("MCP_AUTH_REQUIRED", False):
         errors.append("MCP_AUTH_REQUIRED must be 1")
     audit = _get_audit()
@@ -535,6 +543,8 @@ def _mcp_probe_payload() -> tuple[
         "healthy": False,
         "file_configured": False,
         "keys": 0,
+        "active": 0,
+        "expired": 0,
         "generation": None,
         "reloads": 0,
         "reload_errors": 0,

@@ -69,6 +69,8 @@ def _auth_health(state: Any) -> dict[str, Any]:
             "healthy": True,
             "file_configured": False,
             "keys": 0,
+            "active": 0,
+            "expired": 0,
             "generation": None,
             "reloads": 0,
             "reload_errors": 0,
@@ -87,6 +89,8 @@ def _auth_health(state: Any) -> dict[str, Any]:
         "healthy": True,
         "file_configured": False,
         "keys": 0,
+        "active": 0,
+        "expired": 0,
         "generation": None,
         "reloads": 0,
         "reload_errors": 0,
@@ -136,7 +140,8 @@ async def lifespan(app: FastAPI):
     auth_health = app.state.key_store.health()
     logger.info(
         "service started: version=%s app_env=%s rules=%s groups=%d keywords=%d "
-        "auth_enabled=%s auth_source=%s auth_keys=%d audit_enabled=%s "
+        "auth_enabled=%s auth_source=%s auth_keys=%d auth_active=%d auth_expired=%d "
+        "audit_enabled=%s "
         "audit_fail_closed=%s docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
         __version__,
@@ -147,6 +152,8 @@ async def lifespan(app: FastAPI):
         app.state.key_store.enabled,
         auth_health.get("source", "unknown"),
         int(auth_health.get("keys", 0)),
+        int(auth_health.get("active", 0)),
+        int(auth_health.get("expired", 0)),
         app.state.audit.enabled,
         app.state.audit.fail_closed,
         app.state.docs_enabled,
@@ -462,7 +469,7 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_rate_limit_store_errors_total Rate limit store errors (requests failed closed with 503).",
         "# TYPE ecommerce_compliance_rate_limit_store_errors_total counter",
         f"ecommerce_compliance_rate_limit_store_errors_total {int(snapshot['rate_limit_store_errors_total'])}",
-        "# HELP ecommerce_compliance_auth_healthy Whether the API key store is healthy.",
+        "# HELP ecommerce_compliance_auth_healthy Whether the API key store is healthy and has at least one active key.",
         "# TYPE ecommerce_compliance_auth_healthy gauge",
         f"ecommerce_compliance_auth_healthy {int(bool(auth_status.get('healthy', True)))}",
         "# HELP ecommerce_compliance_auth_source_info Configured API key source.",
@@ -471,9 +478,15 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_auth_file_configured Whether API_KEYS_FILE hot reload is configured.",
         "# TYPE ecommerce_compliance_auth_file_configured gauge",
         f"ecommerce_compliance_auth_file_configured {int(bool(auth_status.get('file_configured', False)))}",
-        "# HELP ecommerce_compliance_auth_keys Number of active API keys in the store.",
+        "# HELP ecommerce_compliance_auth_keys Total number of API keys loaded in the store.",
         "# TYPE ecommerce_compliance_auth_keys gauge",
         f"ecommerce_compliance_auth_keys {int(auth_status.get('keys', 0))}",
+        "# HELP ecommerce_compliance_auth_active_keys Number of active (non-expired) API keys in the store.",
+        "# TYPE ecommerce_compliance_auth_active_keys gauge",
+        f"ecommerce_compliance_auth_active_keys {int(auth_status.get('active', 0))}",
+        "# HELP ecommerce_compliance_auth_expired_keys Number of expired API keys in the store.",
+        "# TYPE ecommerce_compliance_auth_expired_keys gauge",
+        f"ecommerce_compliance_auth_expired_keys {int(auth_status.get('expired', 0))}",
         "# HELP ecommerce_compliance_auth_reloads_total Successful API key file reloads in this process.",
         "# TYPE ecommerce_compliance_auth_reloads_total counter",
         f"ecommerce_compliance_auth_reloads_total {int(auth_status.get('reloads', 0))}",

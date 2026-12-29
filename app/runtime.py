@@ -99,7 +99,13 @@ def production_config_errors(state: Any, *, cors_origins: list[str]) -> list[str
         if callable(health_fn):
             key_store_health = health_fn()
             if not bool(key_store_health.get("healthy", True)):
-                errors.append("API key store is unhealthy")
+                if (
+                    int(key_store_health.get("active", 1)) == 0
+                    and int(key_store_health.get("expired", 0)) > 0
+                ):
+                    errors.append("API key store has no active (non-expired) keys")
+                else:
+                    errors.append("API key store is unhealthy")
 
     if getattr(state, "docs_enabled", False):
         errors.append("DOCS_ENABLED must be 0")

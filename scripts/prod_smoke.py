@@ -172,11 +172,16 @@ def main(argv: list[str] | None = None) -> int:
         and isinstance(auth, dict)
         and auth.get("healthy") is True
         and auth.get("source") in ("env", "file")
-        and int(auth.get("keys", 0)) >= 1,
+        and int(auth.get("keys", 0)) >= 1
+        and int(auth.get("active", 0)) >= 1
+        and int(auth.get("active", 0)) + int(auth.get("expired", 0))
+        == int(auth.get("keys", 0)),
         status,
         f"version={health.get('service_version')} audit_healthy={(audit or {}).get('healthy')} "
         f"rate_limit_backend={(rate_limit or {}).get('backend')} rate_limit_healthy={(rate_limit or {}).get('healthy')} "
-        f"auth_source={(auth or {}).get('source')} auth_healthy={(auth or {}).get('healthy')}",
+        f"auth_source={(auth or {}).get('source')} auth_healthy={(auth or {}).get('healthy')} "
+        f"auth_keys={(auth or {}).get('keys')} auth_active={(auth or {}).get('active')} "
+        f"auth_expired={(auth or {}).get('expired')}",
     )
 
     status, _, raw = call(args.api_base, "/readyz")
@@ -250,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
         status == 200
         and b"ecommerce_compliance_auth_healthy 1" in raw
         and b"ecommerce_compliance_auth_file_configured" in raw
+        and b"ecommerce_compliance_auth_active_keys" in raw
+        and b"ecommerce_compliance_auth_expired_keys" in raw
         and b"ecommerce_compliance_auth_reloads_total" in raw
         and b"ecommerce_compliance_auth_reload_errors_total" in raw
         and b"ecommerce_compliance_auth_store_errors_total 0" in raw,

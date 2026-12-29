@@ -10,12 +10,16 @@ import os
 import re
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("ecommerce_compliance")
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_EXPIRES_AT_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$"
+)
 
 
 class AuthStoreError(RuntimeError):
@@ -28,10 +32,48 @@ class ApiKeyEntry:
     tenant: str
     role: str = "tenant"
     rate_limit: int | None = None
+    expires_at: str | None = None
 
     @property
     def key_id(self) -> str:
         return hashlib.sha256(self.key.encode("utf-8")).hexdigest()[:8]
+
+    @property
+    def expires_at_epoch(self) -> float | None:
+        if not self.expires_at:
+            return None
+        return datetime.fromisoformat(self.expires_at.replace("Z", "+00:00")).timestamp()
+
+
+def _parse_expires_at(value: Any, label: str) -> str | None:
+    """校验可选 expires_at：必须为带 UTC 时区的 ISO-8601 时间戳。"""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _EXPIRES_AT_RE.fullmatch(value.strip()):
+        raise ValueError(
+            f"{label} must be a UTC ISO-8601 timestamp such as 2027-01-01T00:00:00Z"
+        )
+    text = value.strip()
+    try:
+        datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(
+            f"{label} must be a UTC ISO-8601 timestamp such as 2027-01-01T00:00:00Z"
+        ) from exc
+    return text
+
+
+def _utc_now_epoch(now: datetime | None) -> float:
+    if now is None:
+        return datetime.now(timezone.utc).timestamp()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc).timestamp()
+
+
+def _is_expired(entry: ApiKeyEntry, now_epoch: float) -> bool:
+    expires = entry.expires_at_epoch
+    return expires is not None and now_epoch >= expires
 
 
 class _KeyFileError(Exception):
@@ -63,22 +105,20 @@ def _parse_entries(raw: str, label: str) -> tuple[ApiKeyEntry, ...]:
         raise ValueError(f"{label} must be a JSON array")
     entries: list[ApiKeyEntry] = []
     seen_keys: set[str] = set()
-    seen_tenants: set[str] = set()
+    tenant_policies: dict[str, tuple[str, int | None]] = {}
     for index, item in enumerate(data):
         if not isinstance(item, dict):
             raise ValueError(f"{label}[{index}] must be an object")
         key = str(item.get("key") or "").strip()
         if not key:
             raise ValueError(f"{label}[{index}].key is required")
+        if key in seen_keys:
+            raise ValueError(f"{label}[{index}].key is duplicated")
         tenant = str(item.get("tenant") or "").strip()
         if not tenant:
             tenant = f"key-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
         if not _TENANT_RE.fullmatch(tenant):
             raise ValueError(f"{label}[{index}].tenant must match {_TENANT_RE.pattern}")
-        if key in seen_keys:
-            raise ValueError(f"{label}[{index}].key is duplicated")
-        if tenant in seen_tenants:
-            raise ValueError(f"{label}[{index}].tenant is duplicated")
         role = str(item.get("role") or "tenant").strip().lower()
         if role not in ("tenant", "admin"):
             raise ValueError(f"{label}[{index}].role must be 'tenant' or 'admin'")
@@ -92,11 +132,25 @@ def _parse_entries(raw: str, label: str) -> tuple[ApiKeyEntry, ...]:
                 raise ValueError(
                     f"{label}[{index}].rate_limit must be a non-negative integer"
                 )
+        expires_at = _parse_expires_at(
+            item.get("expires_at"), f"{label}[{index}].expires_at"
+        )
+        policy = (role, rate_limit)
+        if tenant in tenant_policies and tenant_policies[tenant] != policy:
+            raise ValueError(
+                f"{label}[{index}].tenant is duplicated with conflicting role or rate_limit"
+            )
         entries.append(
-            ApiKeyEntry(key=key, tenant=tenant, role=role, rate_limit=rate_limit)
+            ApiKeyEntry(
+                key=key,
+                tenant=tenant,
+                role=role,
+                rate_limit=rate_limit,
+                expires_at=expires_at,
+            )
         )
         seen_keys.add(key)
-        seen_tenants.add(tenant)
+        tenant_policies[tenant] = policy
     return tuple(entries)
 
 
@@ -232,9 +286,15 @@ class ApiKeyStore:
             self._healthy = True
             self._last_error = None
             self._reloads += 1
+            now_epoch = _utc_now_epoch(None)
+            expired = sum(1 for entry in entries if _is_expired(entry, now_epoch))
+            active = len(entries) - expired
             logger.info(
-                "api key store reloaded: source=file keys=%d generation=%s reloads=%d",
+                "api key store reloaded: source=file keys=%d active=%d expired=%d "
+                "generation=%s reloads=%d",
                 len(entries),
+                active,
+                expired,
                 generation,
                 self._reloads,
             )
@@ -243,36 +303,55 @@ class ApiKeyStore:
         """文件模式下检查并刷新快照；读取/校验失败抛出 AuthStoreError。"""
         self._refresh_if_changed()
 
-    def authenticate(self, presented: str | None) -> ApiKeyEntry | None:
+    def authenticate(
+        self, presented: str | None, *, now: datetime | None = None
+    ) -> ApiKeyEntry | None:
         if self._file_path is not None:
             self._refresh_if_changed()
         if not presented:
             return None
+        now_epoch = _utc_now_epoch(now)
         with self._lock:
             entries = self._entries
             if not entries:
                 return None
         for entry in entries:
             if hmac.compare_digest(entry.key, presented):
+                if _is_expired(entry, now_epoch):
+                    return None
                 return entry
         return None
 
-    def health(self) -> dict[str, Any]:
+    def health(self, *, now: datetime | None = None) -> dict[str, Any]:
         """返回脱敏的密钥存储健康与重载状态（不包含 key 值）。"""
         if self._file_path is not None:
             try:
                 self._refresh_if_changed()
             except AuthStoreError:
                 pass
+        now_epoch = _utc_now_epoch(now)
         with self._lock:
-            healthy = self._healthy if self._file_path is not None else True
+            loaded_healthy = self._healthy if self._file_path is not None else True
+            if loaded_healthy:
+                entries = self._entries
+                total = len(entries)
+                expired = sum(1 for entry in entries if _is_expired(entry, now_epoch))
+                active = total - expired
+                healthy = active > 0 or total == 0
+            else:
+                total = 0
+                active = 0
+                expired = 0
+                healthy = False
             return {
                 "source": self._source,
                 "configured": self._file_path is not None or bool(self._entries),
                 "enabled": bool(self._entries),
                 "healthy": healthy,
                 "file_configured": self._file_path is not None,
-                "keys": len(self._entries) if healthy else 0,
+                "keys": total,
+                "active": active,
+                "expired": expired,
                 "generation": self._generation,
                 "reloads": self._reloads,
                 "reload_errors": self._reload_errors,

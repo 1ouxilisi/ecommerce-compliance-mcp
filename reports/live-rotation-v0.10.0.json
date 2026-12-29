@@ -1,0 +1,101 @@
+{
+  "version": "0.10.0",
+  "passed": true,
+  "checks": [
+    {
+      "name": "file_mode_start",
+      "passed": true,
+      "detail": "auth={'source': 'file', 'configured': True, 'enabled': True, 'healthy': True, 'file_configured': True, 'keys': 2, 'active': 2, 'expired': 0, 'generation': '1b4437048086', 'reloads': 0, 'reload_errors': 0, 'last_error': None}"
+    },
+    {
+      "name": "file_mode_replaces_env_key",
+      "passed": true,
+      "detail": "status=401 code=1004"
+    },
+    {
+      "name": "overlap_both_keys_accepted",
+      "passed": true,
+      "detail": "old=200 new=200"
+    },
+    {
+      "name": "overlap_audit_key_ids_distinct",
+      "passed": true,
+      "detail": "old_id=9c9303c3 new_id=9fb5c260"
+    },
+    {
+      "name": "overlap_metrics",
+      "passed": true,
+      "detail": "keys=2 active=2 expired=0"
+    },
+    {
+      "name": "overlap_mcp_accepts_both",
+      "passed": true,
+      "detail": "old=200 new=200 active=2"
+    },
+    {
+      "name": "expires_reload_both_active",
+      "passed": true,
+      "detail": "expires_at=2026-12-29T09:21:19Z reloads=1"
+    },
+    {
+      "name": "expires_mcp_health_before_expiry",
+      "passed": true,
+      "detail": "active=2 reloads=1"
+    },
+    {
+      "name": "expired_old_key_rejected_without_reload",
+      "passed": true,
+      "detail": "old_status=401 old_code=1004 new_status=200"
+    },
+    {
+      "name": "expired_health_counts_fields",
+      "passed": true,
+      "detail": "auth={'source': 'file', 'configured': True, 'enabled': True, 'healthy': True, 'file_configured': True, 'keys': 2, 'active': 1, 'expired': 1, 'generation': 'a4c6898f63d7', 'reloads': 1, 'reload_errors': 0, 'last_error': None}"
+    },
+    {
+      "name": "expired_some_readyz_ok",
+      "passed": true,
+      "detail": "status=200"
+    },
+    {
+      "name": "expired_mcp_rejects_old_accepts_new",
+      "passed": true,
+      "detail": "old=401 new=200 active=1 expired=1"
+    },
+    {
+      "name": "expired_metrics",
+      "passed": true,
+      "detail": "keys=2 active=1 expired=1 reloads=1"
+    },
+    {
+      "name": "remove_expired_key_reload",
+      "passed": true,
+      "detail": "keys=1 active=1 reloads=2"
+    },
+    {
+      "name": "invalid_expires_reload_fails_closed",
+      "passed": true,
+      "detail": "api=503/1009 mcp=503 last_error=API_KEYS_FILE[0].expires_at must be a UTC ISO-8601 timestamp such as 2027-01-01T00:00:00Z"
+    },
+    {
+      "name": "invalid_expires_recovery",
+      "passed": true,
+      "detail": "reloads=3 reload_errors=1"
+    },
+    {
+      "name": "all_expired_degrades",
+      "passed": true,
+      "detail": "api_auth={'source': 'file', 'configured': True, 'enabled': True, 'healthy': False, 'file_configured': True, 'keys': 1, 'active': 0, 'expired': 1, 'generation': 'b0b586150eec', 'reloads': 4, 'reload_errors': 1, 'last_error': None} mcp_auth={'source': 'file', 'configured': True, 'enabled': True, 'healthy': False, 'file_configured': True, 'keys': 1, 'active': 0, 'expired': 1, 'generation': 'b0b586150eec', 'reloads': 3, 'reload_errors': 1, 'last_error': None}"
+    },
+    {
+      "name": "all_expired_recovery",
+      "passed": true,
+      "detail": "reloads=5"
+    },
+    {
+      "name": "restored_env_mode",
+      "passed": true,
+      "detail": "env_auth={'source': 'env', 'configured': True, 'enabled': True, 'healthy': True, 'file_configured': False, 'keys': 1, 'active': 1, 'expired': 0, 'generation': None, 'reloads': 0, 'reload_errors': 0, 'last_error': None}"
+    }
+  ]
+}

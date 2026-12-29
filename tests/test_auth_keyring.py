@@ -1,4 +1,4 @@
-"""v0.9.0 API Key 文件热重载：配置解析、原子轮换、失败关闭与 API/MCP 接入。"""
+"""v0.10.0 API Key 文件热重载：配置解析、原子轮换、失败关闭与 API/MCP 接入。"""
 
 from __future__ import annotations
 
@@ -114,9 +114,9 @@ def test_file_store_loads_and_overrides_env(
         (
             [
                 {"key": "a-key", "tenant": "acme"},
-                {"key": "b-key", "tenant": "acme"},
+                {"key": "b-key", "tenant": "acme", "role": "admin"},
             ],
-            "API_KEYS_FILE[1].tenant is duplicated",
+            "API_KEYS_FILE[1].tenant is duplicated with conflicting role or rate_limit",
         ),
         (
             [{"key": "a-key", "tenant": "acme", "role": "root"}],
