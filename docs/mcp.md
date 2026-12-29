@@ -90,6 +90,9 @@ MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8001 python -m app.mcp
 |---|---|---|
 | `MCP_AUTH_REQUIRED` | `0` | 设为 `1` 时缺少或错误 `X-API-Key` 直接拒绝；默认关闭以兼容 Dify / 内部调用 |
 | `MCP_RATE_LIMIT_PER_MINUTE` | `0` | MCP 独立限流（次/分钟）；认证租户按 `mcp:tenant:<tenant>`、匿名按 `mcp:ip:<client_ip>`（stdio 为 `mcp:stdio`）；`0` 关闭，租户可用 `API_KEYS[].rate_limit` 覆盖 |
+| `RATE_LIMIT_BACKEND` | `memory` | 限流存储后端：`memory`（进程内滑动窗口）或 `sqlite`（SQLite 持久滑动窗口，与 API 指向同一数据库时可跨进程共享）；`docker-compose.prod.yml` 默认 `sqlite` |
+| `RATE_LIMIT_DB_PATH` | 空 | `sqlite` 后端必填的数据库文件路径；生产 compose 默认 `/data/rate-limit.sqlite3`（共享 `audit_data` 卷） |
+| `RATE_LIMIT_BUSY_TIMEOUT_MS` | `5000` | SQLite busy 超时毫秒数；存储异常时 MCP 调用返回 `rate limit unavailable` 并审计 `code=1008`/`status=503` |
 | `API_KEYS` / `API_KEY` | 空 | 与 REST 共用；HTTP 请求仅从 `X-API-Key` 读取，不会把 `Authorization` 当 API Key |
 | `AUDIT_LOG_PATH` | 空（关闭） | 与 API 共用审计 JSONL；Docker Compose 中 MCP 也挂载 `audit_data:/data` |
 | `AUDIT_HMAC_KEY` | 空 | 可选；设置后审计哈希链改用 HMAC-SHA256，API 与 MCP 必须使用同一密钥 |
@@ -111,7 +114,7 @@ MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8001 python -m app.mcp
 
 `MCP_HOST` / `MCP_PORT` 由 `app/mcp_server.py` 显式读取并覆盖 FastMCP 设置，因此不要求调用方再设置 `FASTMCP_*`。如果反代使用域名访问，需要额外配置 FastMCP 的 `transport_security` 允许该 Host，否则会被 DNS rebinding 保护拒绝。
 
-v0.7.0 起 streamable-http 模式额外暴露无鉴权的健康探针：`GET /healthz` 返回 `status`（`ok`/`degraded`）、规则与审计 `checks` 以及审计概要；`GET /readyz` 在规则与审计均健康时返回 200/`ready`，否则返回 503/`not_ready`。MCP 容器 `HEALTHCHECK` 使用 `/readyz`；`/mcp` 仍按 `MCP_AUTH_REQUIRED` / `X-API-Key` 强制鉴权。Uvicorn 默认关闭 `Server` 头，并发 200、keep-alive 5s、优雅关闭 30s，可用 `SERVER_LIMIT_CONCURRENCY`、`SERVER_KEEPALIVE_TIMEOUT`、`SERVER_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖。
+v0.7.0 起 streamable-http 模式额外暴露无鉴权的健康探针；v0.8.0 起 `checks`、探针判定与 `/healthz` 响应增加限流状态：`GET /healthz` 返回 `status`（`ok`/`degraded`）、`checks`（`rules`/`audit`/`rate_limit`）、审计概要与 `rate_limit` 概要（`backend`/`healthy`/`store_errors`，不暴露数据库路径）；`GET /readyz` 在规则、审计与限流均健康时返回 200/`ready`，否则返回 503/`not_ready`。SQLite 限流存储异常时 `/readyz` 失败、生产配置校验拒绝启动不健康存储。MCP 容器 `HEALTHCHECK` 使用 `/readyz`；`/mcp` 仍按 `MCP_AUTH_REQUIRED` / `X-API-Key` 强制鉴权。Uvicorn 默认关闭 `Server` 头，并发 200、keep-alive 5s、优雅关闭 30s，可用 `SERVER_LIMIT_CONCURRENCY`、`SERVER_KEEPALIVE_TIMEOUT`、`SERVER_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖。
 
 Docker 方式：
 

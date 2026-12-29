@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.7.0",
+            "APP_VERSION=0.8.0",
             "-t",
             image,
             ".",
@@ -168,6 +168,10 @@ def start_api(docker: str, port: int, key_dir: Path) -> None:
             "AUDIT_SIGNING_PRIVATE_KEY_PATH=/run/secrets/audit_signing_private.pem",
             "-e",
             "RATE_LIMIT_PER_MINUTE=0",
+            "-e",
+            "RATE_LIMIT_BACKEND=sqlite",
+            "-e",
+            "RATE_LIMIT_DB_PATH=/tmp/rate-limit.sqlite3",
             API_IMAGE,
         ],
         capture=True,
@@ -223,6 +227,10 @@ def start_mcp(docker: str, port: int) -> None:
             "MCP_HOST=0.0.0.0",
             "-e",
             "MCP_PORT=8001",
+            "-e",
+            "RATE_LIMIT_BACKEND=sqlite",
+            "-e",
+            "RATE_LIMIT_DB_PATH=/tmp/rate-limit.sqlite3",
             MCP_IMAGE,
         ],
         capture=True,
@@ -260,12 +268,23 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.7.0", "版本 0.7.0")
+        assert_true(health["service_version"] == "0.8.0", "版本 0.8.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
             health["audit"]["enabled"] is True and health["audit"]["healthy"] is True,
             "healthz 审计状态健康",
+        )
+        assert_true(
+            health["rate_limit"]["backend"] == "sqlite"
+            and health["rate_limit"]["healthy"] is True,
+            "healthz SQLite 限流状态健康",
+        )
+        ready = wait_http(f"{base}/readyz")
+        assert_true(
+            ready["status"] == "ready"
+            and ready["checks"] == {"rules": "ok", "audit": "ok", "rate_limit": "ok"},
+            "/readyz 规则、审计与限流检查通过",
         )
         with urllib.request.urlopen(f"{base}/healthz", timeout=10) as response:
             assert_true("Server" not in response.headers, "API 关闭默认 Server 头")
@@ -376,6 +395,16 @@ def main() -> int:
         assert_true(
             "ecommerce_compliance_audit_anchor_history_configured 0" in metrics_text,
             "/metrics 暴露锚点历史链开关（默认 0）",
+        )
+        assert_true(
+            'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in metrics_text
+            and "ecommerce_compliance_rate_limit_healthy 1" in metrics_text,
+            "/metrics 暴露 SQLite 限流后端与健康状态",
+        )
+        assert_true(
+            "ecommerce_compliance_rate_limit_rejections_total 0" in metrics_text
+            and "ecommerce_compliance_rate_limit_store_errors_total 0" in metrics_text,
+            "/metrics 暴露限流拒绝与存储错误计数",
         )
 
         status, body = get_json(
@@ -1075,11 +1104,17 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.7.0", "MCP 版本 0.7.0")
+            assert_true(mcp_ready["service_version"] == "0.8.0", "MCP 版本 0.8.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
-                mcp_health["status"] == "ok" and mcp_health["checks"] == {"rules": "ok", "audit": "ok"},
-                "MCP /healthz 规则与审计检查通过",
+                mcp_health["status"] == "ok"
+                and mcp_health["checks"] == {"rules": "ok", "audit": "ok", "rate_limit": "ok"},
+                "MCP /healthz 规则、审计与限流检查通过",
+            )
+            assert_true(
+                mcp_health["rate_limit"]["backend"] == "sqlite"
+                and mcp_health["rate_limit"]["healthy"] is True,
+                "MCP /healthz SQLite 限流状态健康",
             )
         else:
             print("\n[3/4] 跳过 MCP")

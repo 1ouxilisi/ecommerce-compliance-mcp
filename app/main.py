@@ -21,7 +21,7 @@ from .audit import AuditExportStreamError, AuditLog, hash_texts, sanitize_reques
 from .auth import ApiKeyStore
 from .engine import ComplianceEngine, load_rules
 from .metrics import DURATION_BUCKETS, Metrics
-from .ratelimit import RateLimiterPool
+from .ratelimit import RateLimiterPool, RateLimitStoreError, create_rate_limiter_pool
 from .runtime import (
     DEFAULT_MAX_REQUEST_BYTES,
     RuntimeMiddleware,
@@ -41,6 +41,22 @@ def _env_int(name: str, default: int) -> int:
         return int(os.getenv(name, str(default)))
     except ValueError:
         return default
+
+
+def _rate_limit_health(state: Any) -> dict[str, Any]:
+    pool = getattr(state, "limiters", None)
+    if pool is None:
+        return {"backend": "none", "healthy": True, "store_errors": 0}
+    health_fn = getattr(pool, "health", None)
+    if callable(health_fn):
+        result = health_fn()
+        if isinstance(result, dict):
+            return result
+    return {
+        "backend": str(getattr(pool, "backend", "unknown")),
+        "healthy": True,
+        "store_errors": 0,
+    }
 
 
 def error_response(
@@ -69,7 +85,9 @@ async def lifespan(app: FastAPI):
     app.state.docs_enabled = _DOCS_ENABLED
     app.state.app_env = (os.getenv("APP_ENV", "development") or "development").strip().lower()
     app.state.key_store = ApiKeyStore.from_env()
-    app.state.limiters = RateLimiterPool(_env_int("RATE_LIMIT_PER_MINUTE", 10))
+    app.state.limiters = create_rate_limiter_pool(
+        _env_int("RATE_LIMIT_PER_MINUTE", 10)
+    )
     app.state.audit = AuditLog(os.getenv("AUDIT_LOG_PATH", "").strip())
     app.state.metrics = Metrics()
     if app.state.app_env in ("production", "prod"):
@@ -83,7 +101,7 @@ async def lifespan(app: FastAPI):
     logger.info(
         "service started: version=%s app_env=%s rules=%s groups=%d keywords=%d "
         "auth_enabled=%s audit_enabled=%s audit_fail_closed=%s docs_enabled=%s "
-        "max_request_bytes=%d cors_origins=%d",
+        "max_request_bytes=%d cors_origins=%d rate_limit_backend=%s",
         __version__,
         app.state.app_env,
         ruleset.version,
@@ -95,8 +113,14 @@ async def lifespan(app: FastAPI):
         app.state.docs_enabled,
         app.state.max_request_bytes,
         len(getattr(app.state, "cors_origins", [])),
+        getattr(app.state.limiters, "backend", "unknown"),
     )
-    yield
+    try:
+        yield
+    finally:
+        close = getattr(app.state.limiters, "close", None)
+        if callable(close):
+            close()
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -147,8 +171,17 @@ async def access_guard(request: Request, call_next):
                 client_host = request.client.host if request.client else "unknown"
                 scope_key = f"ip:{client_host}"
                 override = None
-            allowed, retry_after = pool.hit(scope_key, override)
+            metrics: Metrics | None = getattr(request.app.state, "metrics", None)
+            try:
+                allowed, retry_after = pool.hit(scope_key, override)
+            except RateLimitStoreError:
+                logger.error("rate limit store unavailable")
+                if metrics is not None:
+                    metrics.record_rate_limit_store_error()
+                return error_response(1008, "rate limit unavailable", status_code=503)
             if not allowed:
+                if metrics is not None:
+                    metrics.record_rate_limit_rejection()
                 return error_response(
                     1003,
                     "rate limit exceeded",
@@ -212,17 +245,20 @@ async def healthz(request: Request) -> dict[str, Any]:
         "healthy": True,
         "fail_closed": False,
     }
+    rate_limit_health = _rate_limit_health(request.app.state)
+    healthy = bool(audit_health["healthy"]) and bool(rate_limit_health.get("healthy", True))
     return {
-        "status": "ok" if audit_health["healthy"] else "degraded",
+        "status": "ok" if healthy else "degraded",
         "service_version": __version__,
         **ruleset.metadata(),
         "audit": audit_health,
+        "rate_limit": rate_limit_health,
     }
 
 
 @app.get("/readyz")
 async def readyz(request: Request) -> Any:
-    """就绪探针：规则引擎已加载且审计运行时健康时返回 200，否则返回 503。"""
+    """就绪探针：规则引擎、审计运行时与限流存储均健康时返回 200，否则返回 503。"""
     engine = getattr(request.app.state, "engine", None)
     audit: AuditLog | None = getattr(request.app.state, "audit", None)
     audit_health = audit.health() if audit is not None else {
@@ -231,9 +267,11 @@ async def readyz(request: Request) -> Any:
         "healthy": True,
         "fail_closed": False,
     }
+    rate_limit_health = _rate_limit_health(request.app.state)
     checks = {
         "rules": "ok" if engine is not None else "failed",
         "audit": "ok" if bool(audit_health.get("healthy")) else "failed",
+        "rate_limit": "ok" if bool(rate_limit_health.get("healthy", True)) else "failed",
     }
     ready = all(value == "ok" for value in checks.values())
     body = {
@@ -269,6 +307,7 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "anchor_failures": 0,
         "consecutive_failures": 0,
     }
+    rate_limit_status = _rate_limit_health(request.app.state)
     lines = [
         "# HELP ecommerce_compliance_http_requests_total Total HTTP requests.",
         "# TYPE ecommerce_compliance_http_requests_total counter",
@@ -355,6 +394,18 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_consecutive_failures Consecutive audit write or anchor failures.",
         "# TYPE ecommerce_compliance_audit_consecutive_failures gauge",
         f"ecommerce_compliance_audit_consecutive_failures {int(audit_status['consecutive_failures'])}",
+        "# HELP ecommerce_compliance_rate_limit_backend_info Configured rate limit backend.",
+        "# TYPE ecommerce_compliance_rate_limit_backend_info gauge",
+        f'ecommerce_compliance_rate_limit_backend_info{{backend="{rate_limit_status.get("backend", "unknown")}"}} 1',
+        "# HELP ecommerce_compliance_rate_limit_healthy Whether the rate limit store is healthy.",
+        "# TYPE ecommerce_compliance_rate_limit_healthy gauge",
+        f"ecommerce_compliance_rate_limit_healthy {int(bool(rate_limit_status.get('healthy', True)))}",
+        "# HELP ecommerce_compliance_rate_limit_rejections_total HTTP requests rejected by rate limiting.",
+        "# TYPE ecommerce_compliance_rate_limit_rejections_total counter",
+        f"ecommerce_compliance_rate_limit_rejections_total {int(snapshot['rate_limit_rejections_total'])}",
+        "# HELP ecommerce_compliance_rate_limit_store_errors_total Rate limit store errors (requests failed closed with 503).",
+        "# TYPE ecommerce_compliance_rate_limit_store_errors_total counter",
+        f"ecommerce_compliance_rate_limit_store_errors_total {int(snapshot['rate_limit_store_errors_total'])}",
     ]
     return PlainTextResponse("\n".join(lines) + "\n")
 

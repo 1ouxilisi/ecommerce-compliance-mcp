@@ -6,8 +6,8 @@ services:
       context: .
       target: api
       args:
-        APP_VERSION: "0.7.0"
-    image: ecommerce-compliance-mcp:0.7.0
+        APP_VERSION: "0.8.0"
+    image: ecommerce-compliance-mcp:0.8.0
     ports:
       - "127.0.0.1:8000:8000"
     environment:
@@ -15,6 +15,9 @@ services:
       MAX_TEXT_LENGTH: "5000"
       MAX_BATCH_SIZE: "50"
       RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-10}"
+      RATE_LIMIT_BACKEND: "${RATE_LIMIT_BACKEND:-memory}"
+      RATE_LIMIT_DB_PATH: "${RATE_LIMIT_DB_PATH:-/data/rate-limit.sqlite3}"
+      RATE_LIMIT_BUSY_TIMEOUT_MS: "${RATE_LIMIT_BUSY_TIMEOUT_MS:-5000}"
       DOCS_ENABLED: "0"
       API_KEY: "${API_KEY:-}"
       API_KEYS: "${API_KEYS:-}"
@@ -55,8 +58,8 @@ services:
       context: .
       target: mcp
       args:
-        APP_VERSION: "0.7.0"
-    image: ecommerce-compliance-mcp:0.7.0-mcp
+        APP_VERSION: "0.8.0"
+    image: ecommerce-compliance-mcp:0.8.0-mcp
     ports:
       - "127.0.0.1:8001:8001"
     environment:
@@ -68,6 +71,9 @@ services:
       MCP_PORT: "8001"
       MCP_AUTH_REQUIRED: "${MCP_AUTH_REQUIRED:-0}"
       MCP_RATE_LIMIT_PER_MINUTE: "${MCP_RATE_LIMIT_PER_MINUTE:-0}"
+      RATE_LIMIT_BACKEND: "${RATE_LIMIT_BACKEND:-memory}"
+      RATE_LIMIT_DB_PATH: "${RATE_LIMIT_DB_PATH:-/data/rate-limit.sqlite3}"
+      RATE_LIMIT_BUSY_TIMEOUT_MS: "${RATE_LIMIT_BUSY_TIMEOUT_MS:-5000}"
       API_KEY: "${API_KEY:-}"
       API_KEYS: "${API_KEYS:-}"
       AUDIT_LOG_PATH: "${AUDIT_LOG_PATH:-/data/audit.jsonl}"

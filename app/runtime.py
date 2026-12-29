@@ -121,8 +121,14 @@ def production_config_errors(state: Any, *, cors_origins: list[str]) -> list[str
     if int(getattr(state, "max_batch_size", 0)) <= 0:
         errors.append("MAX_BATCH_SIZE must be greater than 0")
     limiters = getattr(state, "limiters", None)
-    if limiters is not None and int(getattr(limiters, "default_limit", 0)) <= 0:
-        errors.append("RATE_LIMIT_PER_MINUTE must be greater than 0")
+    if limiters is not None:
+        if int(getattr(limiters, "default_limit", 0)) <= 0:
+            errors.append("RATE_LIMIT_PER_MINUTE must be greater than 0")
+        health_fn = getattr(limiters, "health", None)
+        if callable(health_fn):
+            limiter_health = health_fn()
+            if not bool(limiter_health.get("healthy", True)):
+                errors.append("rate limit store is unhealthy")
 
     return errors
 

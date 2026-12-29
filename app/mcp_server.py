@@ -22,7 +22,12 @@ from . import __version__
 from .audit import AuditLog, hash_texts, sanitize_request_id, utc_now
 from .auth import ApiKeyStore
 from .engine import ComplianceEngine, load_rules
-from .ratelimit import RateLimiterPool
+from .ratelimit import (
+    RateLimiterPool,
+    RateLimitStoreError,
+    SqliteRateLimiterPool,
+    create_rate_limiter_pool,
+)
 from .service import CheckInputError, build_batch_result, rules_summary, validate_text
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "rules" / "ecommerce_rules.json"
@@ -31,7 +36,7 @@ logger = logging.getLogger("ecommerce_compliance.mcp")
 _engine: ComplianceEngine | None = None
 _store: ApiKeyStore | None = None
 _audit: AuditLog | None = None
-_limiters: RateLimiterPool | None = None
+_limiters: RateLimiterPool | SqliteRateLimiterPool | None = None
 _state_lock = threading.Lock()
 
 
@@ -76,12 +81,14 @@ def _get_audit() -> AuditLog:
     return _audit
 
 
-def _get_limiters() -> RateLimiterPool:
+def _get_limiters() -> RateLimiterPool | SqliteRateLimiterPool:
     global _limiters
     if _limiters is None:
         with _state_lock:
             if _limiters is None:
-                _limiters = RateLimiterPool(_env_int("MCP_RATE_LIMIT_PER_MINUTE", 0))
+                _limiters = create_rate_limiter_pool(
+                    _env_int("MCP_RATE_LIMIT_PER_MINUTE", 0)
+                )
     return _limiters
 
 
@@ -89,6 +96,10 @@ def _reset_runtime_state() -> None:
     """供测试重置进程内缓存；生产进程只在启动时初始化一次。"""
     global _engine, _store, _audit, _limiters
     with _state_lock:
+        if _limiters is not None:
+            close = getattr(_limiters, "close", None)
+            if callable(close):
+                close()
         _engine = None
         _store = None
         _audit = None
@@ -114,6 +125,10 @@ def _validate_production_config() -> None:
             errors.append("AUDIT_MAX_BYTES must be greater than 0")
         if audit.last_error:
             errors.append(f"audit runtime error: {audit.last_error}")
+    limiters = _get_limiters()
+    health_fn = getattr(limiters, "health", None)
+    if callable(health_fn) and not bool(health_fn().get("healthy", True)):
+        errors.append("rate limit store is unhealthy")
     if errors:
         message = "invalid production MCP configuration: " + "; ".join(errors)
         logger.error(message)
@@ -305,7 +320,17 @@ def _begin_call(
         limit_override = None
 
     pool = _get_limiters()
-    allowed, retry_after = pool.hit(scope_key, limit_override)
+    try:
+        allowed, retry_after = pool.hit(scope_key, limit_override)
+    except RateLimitStoreError:
+        logger.error("mcp rate limit store unavailable")
+        _record_audit(
+            ctx,
+            code=1008,
+            status=503,
+            error="rate limit unavailable",
+        )
+        raise RuntimeError("rate limit unavailable") from None
     if not allowed:
         _record_audit(
             ctx,
@@ -459,8 +484,8 @@ async def _send_json_response(send: Send, status: int, payload: dict[str, Any]) 
     await send({"type": "http.response.body", "body": body})
 
 
-def _mcp_probe_payload() -> tuple[dict[str, str], dict[str, Any]]:
-    checks = {"rules": "ok", "audit": "ok"}
+def _mcp_probe_payload() -> tuple[dict[str, str], dict[str, Any], dict[str, Any]]:
+    checks = {"rules": "ok", "audit": "ok", "rate_limit": "ok"}
     try:
         get_engine()
     except Exception as exc:  # noqa: BLE001 - 探针只暴露状态，不泄露内部异常细节
@@ -470,12 +495,32 @@ def _mcp_probe_payload() -> tuple[dict[str, str], dict[str, Any]]:
     audit_health = audit.health()
     if not bool(audit_health.get("healthy")):
         checks["audit"] = "failed"
+    rate_limit_health: dict[str, Any] = {
+        "backend": "unavailable",
+        "healthy": False,
+        "store_errors": 0,
+    }
+    try:
+        limiters = _get_limiters()
+        health_fn = getattr(limiters, "health", None)
+        if callable(health_fn):
+            rate_limit_health = dict(health_fn())
+        else:
+            rate_limit_health = {
+                "backend": str(getattr(limiters, "backend", "unknown")),
+                "healthy": True,
+                "store_errors": 0,
+            }
+    except Exception as exc:  # noqa: BLE001 - 探针失败只标记 not_ready
+        logger.warning("mcp readiness probe: rate limit unavailable (%s)", type(exc).__name__)
+    if not bool(rate_limit_health.get("healthy", True)):
+        checks["rate_limit"] = "failed"
     return checks, {
         "enabled": bool(audit_health.get("enabled")),
         "configured": bool(audit_health.get("configured")),
         "healthy": bool(audit_health.get("healthy")),
         "fail_closed": bool(audit_health.get("fail_closed")),
-    }
+    }, rate_limit_health
 
 
 class _McpHttpAuthMiddleware:
@@ -491,7 +536,7 @@ class _McpHttpAuthMiddleware:
         path = str(scope.get("path", ""))
         method = str(scope.get("method", "GET")).upper()
         if method == "GET" and path in ("/healthz", "/readyz"):
-            checks, audit_summary = _mcp_probe_payload()
+            checks, audit_summary, rate_limit_summary = _mcp_probe_payload()
             ready = all(value == "ok" for value in checks.values())
             if path == "/healthz":
                 await _send_json_response(
@@ -503,6 +548,7 @@ class _McpHttpAuthMiddleware:
                         "transport": "streamable-http",
                         "checks": checks,
                         "audit": audit_summary,
+                        "rate_limit": rate_limit_summary,
                     },
                 )
             else:

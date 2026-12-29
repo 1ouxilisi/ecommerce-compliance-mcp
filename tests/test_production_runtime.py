@@ -1,4 +1,4 @@
-"""v0.7.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
+"""v0.8.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
 
 from __future__ import annotations
 
@@ -31,6 +31,9 @@ def _clean_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CORS_ALLOW_ORIGINS",
         "MAX_REQUEST_BYTES",
         "RATE_LIMIT_PER_MINUTE",
+        "RATE_LIMIT_BACKEND",
+        "RATE_LIMIT_DB_PATH",
+        "RATE_LIMIT_BUSY_TIMEOUT_MS",
         "MCP_AUTH_REQUIRED",
         "MCP_RATE_LIMIT_PER_MINUTE",
         "ACCESS_LOG_ENABLED",
@@ -87,7 +90,7 @@ def test_readyz_and_degraded_when_audit_write_fails(
         ready = client.get("/readyz")
         assert ready.status_code == 200
         assert ready.json()["status"] == "ready"
-        assert ready.json()["checks"] == {"rules": "ok", "audit": "ok"}
+        assert ready.json()["checks"] == {"rules": "ok", "audit": "ok", "rate_limit": "ok"}
 
         assert client.post(CHECK_URL, json={"text": "正常描述"}).status_code == 200
         not_ready = client.get("/readyz")
@@ -273,7 +276,7 @@ def test_mcp_http_health_and_readyz(monkeypatch: pytest.MonkeyPatch) -> None:
             body = health.json()
             assert body["status"] == "ok"
             assert body["transport"] == "streamable-http"
-            assert body["checks"] == {"rules": "ok", "audit": "ok"}
+            assert body["checks"] == {"rules": "ok", "audit": "ok", "rate_limit": "ok"}
             assert health.headers["x-content-type-options"] == "nosniff"
             assert health.headers["cache-control"] == "no-store"
 

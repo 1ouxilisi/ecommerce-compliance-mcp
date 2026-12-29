@@ -156,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     status, _, raw = call(args.api_base, "/healthz")
     health = _json_body(raw) or {}
     audit = health.get("audit") if isinstance(health, dict) else None
+    rate_limit = health.get("rate_limit") if isinstance(health, dict) else None
     add(
         "healthz",
         status == 200
@@ -163,16 +164,22 @@ def main(argv: list[str] | None = None) -> int:
         and health.get("service_version") == args.expect_version
         and isinstance(audit, dict)
         and audit.get("healthy") is True
-        and audit.get("fail_closed") is True,
+        and audit.get("fail_closed") is True
+        and isinstance(rate_limit, dict)
+        and rate_limit.get("healthy") is True
+        and rate_limit.get("backend") == "sqlite",
         status,
-        f"version={health.get('service_version')} audit_healthy={(audit or {}).get('healthy')}",
+        f"version={health.get('service_version')} audit_healthy={(audit or {}).get('healthy')} "
+        f"rate_limit_backend={(rate_limit or {}).get('backend')} rate_limit_healthy={(rate_limit or {}).get('healthy')}",
     )
 
     status, _, raw = call(args.api_base, "/readyz")
     ready = _json_body(raw) or {}
     add(
         "readyz",
-        status == 200 and ready.get("status") == "ready" and ready.get("checks") == {"rules": "ok", "audit": "ok"},
+        status == 200
+        and ready.get("status") == "ready"
+        and ready.get("checks") == {"rules": "ok", "audit": "ok", "rate_limit": "ok"},
         status,
         json.dumps(ready.get("checks") if isinstance(ready, dict) else None, ensure_ascii=False),
     )
@@ -217,6 +224,16 @@ def main(argv: list[str] | None = None) -> int:
         status,
         "",
     )
+    add(
+        "metrics_rate_limit",
+        status == 200
+        and b'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in raw
+        and b"ecommerce_compliance_rate_limit_healthy 1" in raw
+        and b"ecommerce_compliance_rate_limit_rejections_total" in raw
+        and b"ecommerce_compliance_rate_limit_store_errors_total 0" in raw,
+        status,
+        "backend=sqlite healthy=1 store_errors=0",
+    )
 
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
     body = _json_body(raw) or {}
@@ -229,6 +246,36 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if not args.skip_mcp:
+        mcp_gateway_headers = {"Authorization": f"Bearer {mcp_token}"}
+        status, _, raw = call(args.mcp_base, "/healthz", headers=mcp_gateway_headers)
+        mcp_health = _json_body(raw) or {}
+        mcp_checks = mcp_health.get("checks") if isinstance(mcp_health, dict) else None
+        mcp_rate_limit = mcp_health.get("rate_limit") if isinstance(mcp_health, dict) else None
+        add(
+            "mcp_healthz",
+            status == 200
+            and mcp_health.get("status") == "ok"
+            and mcp_health.get("service_version") == args.expect_version
+            and mcp_checks == {"rules": "ok", "audit": "ok", "rate_limit": "ok"}
+            and isinstance(mcp_rate_limit, dict)
+            and mcp_rate_limit.get("healthy") is True
+            and mcp_rate_limit.get("backend") == "sqlite",
+            status,
+            f"version={mcp_health.get('service_version')} checks={json.dumps(mcp_checks, ensure_ascii=False)} "
+            f"rate_limit_backend={(mcp_rate_limit or {}).get('backend')}",
+        )
+        status, _, raw = call(args.mcp_base, "/readyz", headers=mcp_gateway_headers)
+        mcp_ready = _json_body(raw) or {}
+        mcp_ready_checks = mcp_ready.get("checks") if isinstance(mcp_ready, dict) else None
+        add(
+            "mcp_readyz",
+            status == 200
+            and mcp_ready.get("status") == "ready"
+            and mcp_ready_checks == {"rules": "ok", "audit": "ok", "rate_limit": "ok"},
+            status,
+            json.dumps(mcp_ready_checks, ensure_ascii=False),
+        )
+
         mcp_payload = {
             "jsonrpc": "2.0",
             "id": 1,

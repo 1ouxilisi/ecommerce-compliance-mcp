@@ -22,6 +22,8 @@ class Metrics:
         default_factory=lambda: [0 for _ in DURATION_BUCKETS]
     )
     status_counts: dict[int, int] = field(default_factory=dict)
+    rate_limit_rejections_total: int = 0
+    rate_limit_store_errors_total: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def begin_request(self, *, is_check: bool = False) -> None:
@@ -53,6 +55,14 @@ class Metrics:
         with self._lock:
             self.errors_total += 1
 
+    def record_rate_limit_rejection(self) -> None:
+        with self._lock:
+            self.rate_limit_rejections_total += 1
+
+    def record_rate_limit_store_error(self) -> None:
+        with self._lock:
+            self.rate_limit_store_errors_total += 1
+
     def snapshot(self) -> dict[str, object]:
         with self._lock:
             return {
@@ -64,5 +74,7 @@ class Metrics:
                 "duration_sum": self.duration_sum,
                 "duration_buckets": list(self.duration_buckets),
                 "status_counts": dict(sorted(self.status_counts.items())),
+                "rate_limit_rejections_total": self.rate_limit_rejections_total,
+                "rate_limit_store_errors_total": self.rate_limit_store_errors_total,
                 "uptime_seconds": max(0.0, time.monotonic() - self.started_at),
             }

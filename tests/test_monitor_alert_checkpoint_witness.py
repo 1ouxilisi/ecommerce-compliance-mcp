@@ -365,7 +365,7 @@ def test_witness_service_monotonic_rollback_fork_and_persistence(
     try:
         status, health = _http("GET", base + "/healthz")
         assert status == 200
-        assert health["service_version"] == "0.7.0"
+        assert health["service_version"] == "0.8.0"
         assert health["witness_seq"] == 0 and health["anchored"] is False
         assert _http("GET", base + "/v1/anchor")[0] == 404
         assert _http("POST", base + "/healthz", body=b"{}")[0] == 405

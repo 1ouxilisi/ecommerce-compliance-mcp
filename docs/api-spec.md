@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.7.0
+# 电商直播话术合规校验服务 · 接口契约 v0.8.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -9,11 +9,12 @@
 - Content-Type：`application/json`
 - 文本长度上限：5000 字符（`MAX_TEXT_LENGTH` 可配置，超出返回 1001）
 - 限流：单实例默认 10 次/分钟；启用多租户后按 `tenant` 计数，未启用时按客户端 IP；`RATE_LIMIT_PER_MINUTE` 全局调整，`API_KEYS[].rate_limit` 按租户覆盖，`0` 关闭
+- 限流存储：`RATE_LIMIT_BACKEND=memory`（默认，单进程内存）或 `sqlite`（`RATE_LIMIT_DB_PATH` 必填，`RATE_LIMIT_BUSY_TIMEOUT_MS` 默认 5000），SQLite 模式可跨 API/MCP 进程与重启共享滑动窗口；存储不可用时失败关闭返回 HTTP 503 / code `1008`（`msg="rate limit unavailable"`）
 - 鉴权：配置 `API_KEY` 或 `API_KEYS` 后需带请求头 `X-API-Key`，未配置不校验
 - 请求体上限：默认 `1048576` 字节（`MAX_REQUEST_BYTES` 可配置），超限返回 HTTP 413 / code `1007`
 - 通用响应头：`X-Request-ID`（客户端可透传合法 ID，否则服务生成）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`；`/api/*` 响应带 `Cache-Control: no-store`
-- 探针：`GET /healthz` 进程存活与依赖摘要；`GET /readyz` 仅在审计健康时返回 200 且 `status="ready"`，否则返回 503 且 `status="not_ready"`，供容器与负载均衡摘流
-- 指标：`GET /metrics` 暴露请求总数、5xx 错误、按状态码响应计数 `ecommerce_compliance_http_responses_total{status}`、in-flight、延迟直方图与审计状态指标；鉴权规则与 `/metrics` 原有约定一致
+- 探针：`GET /healthz` 进程存活与依赖摘要（含 `audit` 与 `rate_limit` 概要）；`GET /readyz` 仅在规则、审计与限流均健康时返回 200 且 `status="ready"`，否则返回 503 且 `status="not_ready"`，供容器与负载均衡摘流
+- 指标：`GET /metrics` 暴露请求总数、5xx 错误、按状态码响应计数 `ecommerce_compliance_http_responses_total{status}`、in-flight、延迟直方图、审计状态指标与限流指标（`ecommerce_compliance_rate_limit_backend_info{backend}`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_rejections_total`、`ecommerce_compliance_rate_limit_store_errors_total`）；鉴权规则与 `/metrics` 原有约定一致
 
 请求体：
 
@@ -206,6 +207,8 @@
 ### 5.2 租户限流
 
 启用鉴权后按 `tenant:<tenant>` 计数，各租户配额互相独立；未启用鉴权时按 `ip:<client_host>` 计数。`POST /api/v1/ecommerce/compliance/check`、`POST .../check/batch`、`GET /api/v1/ecommerce/rules` 计入配额；`GET /api/v1/audit/summary`、`GET /api/v1/audit/entries` 只鉴权、不占用检测配额；`/metrics` 只鉴权且仅 `admin` 可读（多租户模式）。
+
+v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 API/MCP 各自命名空间隔离，同一数据库文件可被 API 与 MCP 容器共享，重启后窗口计数保留；`limit<=0`（全局或租户覆盖为 0）直接放行且不写数据库。SQLite busy 超时由 `RATE_LIMIT_BUSY_TIMEOUT_MS` 配置（默认 5000ms）；读写失败、数据库不可用或实例已关闭时失败关闭，HTTP 请求返回 503 / `code=1008` / `msg="rate limit unavailable"`，`/healthz` 标记 `rate_limit.healthy=false`（`status=degraded`），`/readyz` 返回 503，并累计 `ecommerce_compliance_rate_limit_store_errors_total`；429 拒绝累计 `ecommerce_compliance_rate_limit_rejections_total`。
 
 ### 5.3 审计摘要
 
@@ -1005,6 +1008,7 @@
 | 1005 | 403 | 无权限访问目标租户审计数据或 `/metrics`（仅 admin） |
 | 1006 | 503 | `AUDIT_FAIL_CLOSED=1` 时审计写入/锚点更新失败或审计未正确配置，拒绝返回检测成功结果 |
 | 1007 | 413 | 请求体超过 `MAX_REQUEST_BYTES` 上限（HTTP 层直接拒绝） |
+| 1008 | 503 | 限流存储不可用（SQLite 数据库异常或关闭），拒绝请求 |
 | 5000 | 500 | 服务内部错误 |
 
 业务错误统一返回 HTTP 200，调用方以 `code` 为准；鉴权、越权、限流、失败关闭与请求体超限拦截使用 401 / 403 / 429 / 503 / 413。
@@ -1022,6 +1026,7 @@
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.8.0` 共享持久限流与限流可观测性：新增可选 SQLite 滑动窗口后端（`RATE_LIMIT_BACKEND=sqlite`、`RATE_LIMIT_DB_PATH`、`RATE_LIMIT_BUSY_TIMEOUT_MS`），支持 API/MCP 跨进程与重启共享配额；SQLite 不可用时失败关闭返回 503 / code `1008` 并记审计（MCP 报 `rate limit unavailable`）；API/MCP `/healthz` 与 `/readyz` 增加 `rate_limit` 健康检查，生产启动校验拒绝不健康存储；`/metrics` 新增限流后端信息、健康、拒绝计数与存储错误计数四项指标。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.7.0` 生产观测与入口加固：`/metrics` 新增 `ecommerce_compliance_http_responses_total{status}` 按状态码 HTTP 响应计数；MCP HTTP 传输新增无鉴权 `/healthz`、`/readyz` 探针（返回规则与审计检查结果，未就绪返回 503），MCP 容器健康检查改走 `/readyz`；API/MCP Uvicorn 关闭默认 `Server` 头，API 关闭重复访问日志，限制并发 200、keep-alive 5s 与优雅关闭 30s（MCP 支持 `SERVER_LIMIT_CONCURRENCY`/`SERVER_KEEPALIVE_TIMEOUT`/`SERVER_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖）；Caddy 入口增加 2MB 请求体上限、读头 10s/空闲 2m 与后端连接超时；新增 GitHub Actions CI 与版本一致性测试。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.6.0` 生产运行层硬化：新增 `RuntimeMiddleware`（请求 ID 注入与响应头、1MiB 可配置请求体上限 413/1007、安全响应头、API 响应 `Cache-Control: no-store`、结构化 JSON 访问日志、请求延迟直方图与 in-flight 指标）；新增 `/readyz` 就绪探针（审计退化返回 503）；`APP_ENV=production/prod` 启动期强校验生产必需配置；MCP `/mcp` HTTP 传输层统一校验 `X-API-Key`，覆盖握手前请求；`Dockerfile` 健康检查改走 `/readyz`；新增 `scripts/load_test.py` 与 `scripts/prod_smoke.py` 生产验收脚本。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 - `v0.5.62` 策略状态外部签名锚新增序列链（`anchor_sequence` / `previous_anchor_sha256`）与持久化锚防回滚状态：接收端与离线核验新增 `--...pin-policy-state-anchor-state`，拒绝状态锚整体回放、同序号分叉、跳号、前序失配与地板回退；状态锚签发 CLI 支持链式签发与初始状态输出；未提供新参数时保持 v0.5.61 兼容，服务端接口、REST/MCP、归档、审计证据包与规则行为不变。
