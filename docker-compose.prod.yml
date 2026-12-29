@@ -10,14 +10,33 @@ services:
       context: .
       target: api
       args:
-        APP_VERSION: "0.4.1"
-    image: ecommerce-compliance-mcp:0.4.1
+        APP_VERSION: "0.5.62"
+    image: ecommerce-compliance-mcp:0.5.62
     environment:
       RULES_PATH: /app/rules/ecommerce_rules.json
       MAX_TEXT_LENGTH: "5000"
       MAX_BATCH_SIZE: "50"
       RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-60}"
+      DOCS_ENABLED: "0"
       API_KEY: "${API_KEY:?API_KEY is required}"
+      API_KEYS: "${API_KEYS:-}"
+      AUDIT_LOG_PATH: "${AUDIT_LOG_PATH:-/data/audit.jsonl}"
+      AUDIT_HMAC_KEY: "${AUDIT_HMAC_KEY:-}"
+      AUDIT_MAX_BYTES: "${AUDIT_MAX_BYTES:-0}"
+      AUDIT_ANCHOR_PATH: "${AUDIT_ANCHOR_PATH:-}"
+      AUDIT_ANCHOR_HISTORY_PATH: "${AUDIT_ANCHOR_HISTORY_PATH:-}"
+      AUDIT_FAIL_CLOSED: "${AUDIT_FAIL_CLOSED:-0}"
+      AUDIT_SIGNING_PRIVATE_KEY_PATH: "${AUDIT_SIGNING_PRIVATE_KEY_PATH:-}"
+      AUDIT_SIGNING_PRIVATE_KEY: "${AUDIT_SIGNING_PRIVATE_KEY:-}"
+      AUDIT_SIGNING_KEY_ID: "${AUDIT_SIGNING_KEY_ID:-}"
+      AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS: "${AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS:-}"
+      AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS_PATH: "${AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS_PATH:-}"
+      AUDIT_SIGNING_REVOKED_KEY_IDS: "${AUDIT_SIGNING_REVOKED_KEY_IDS:-}"
+      AUDIT_SIGNING_REVOCATION_LIST_PATH: "${AUDIT_SIGNING_REVOCATION_LIST_PATH:-}"
+      AUDIT_SIGNING_REVOCATION_PUBLIC_KEY: "${AUDIT_SIGNING_REVOCATION_PUBLIC_KEY:-}"
+      AUDIT_SIGNING_REVOCATION_PUBLIC_KEY_PATH: "${AUDIT_SIGNING_REVOCATION_PUBLIC_KEY_PATH:-}"
+    volumes:
+      - audit_data:/data
     read_only: true
     tmpfs:
       - /tmp:size=16m
@@ -39,8 +58,8 @@ services:
       context: .
       target: mcp
       args:
-        APP_VERSION: "0.4.1"
-    image: ecommerce-compliance-mcp:0.4.1-mcp
+        APP_VERSION: "0.5.62"
+    image: ecommerce-compliance-mcp:0.5.62-mcp
     environment:
       RULES_PATH: /app/rules/ecommerce_rules.json
       MAX_TEXT_LENGTH: "5000"
@@ -48,6 +67,27 @@ services:
       MCP_TRANSPORT: streamable-http
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8001"
+      MCP_AUTH_REQUIRED: "${MCP_AUTH_REQUIRED:-0}"
+      MCP_RATE_LIMIT_PER_MINUTE: "${MCP_RATE_LIMIT_PER_MINUTE:-0}"
+      API_KEY: "${API_KEY:?API_KEY is required}"
+      API_KEYS: "${API_KEYS:-}"
+      AUDIT_LOG_PATH: "${AUDIT_LOG_PATH:-/data/audit.jsonl}"
+      AUDIT_HMAC_KEY: "${AUDIT_HMAC_KEY:-}"
+      AUDIT_MAX_BYTES: "${AUDIT_MAX_BYTES:-0}"
+      AUDIT_ANCHOR_PATH: "${AUDIT_ANCHOR_PATH:-}"
+      AUDIT_ANCHOR_HISTORY_PATH: "${AUDIT_ANCHOR_HISTORY_PATH:-}"
+      AUDIT_FAIL_CLOSED: "${AUDIT_FAIL_CLOSED:-0}"
+      AUDIT_SIGNING_PRIVATE_KEY_PATH: "${AUDIT_SIGNING_PRIVATE_KEY_PATH:-}"
+      AUDIT_SIGNING_PRIVATE_KEY: "${AUDIT_SIGNING_PRIVATE_KEY:-}"
+      AUDIT_SIGNING_KEY_ID: "${AUDIT_SIGNING_KEY_ID:-}"
+      AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS: "${AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS:-}"
+      AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS_PATH: "${AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS_PATH:-}"
+      AUDIT_SIGNING_REVOKED_KEY_IDS: "${AUDIT_SIGNING_REVOKED_KEY_IDS:-}"
+      AUDIT_SIGNING_REVOCATION_LIST_PATH: "${AUDIT_SIGNING_REVOCATION_LIST_PATH:-}"
+      AUDIT_SIGNING_REVOCATION_PUBLIC_KEY: "${AUDIT_SIGNING_REVOCATION_PUBLIC_KEY:-}"
+      AUDIT_SIGNING_REVOCATION_PUBLIC_KEY_PATH: "${AUDIT_SIGNING_REVOCATION_PUBLIC_KEY_PATH:-}"
+    volumes:
+      - audit_data:/data
     read_only: true
     tmpfs:
       - /tmp:size=16m
@@ -72,8 +112,8 @@ services:
       mcp:
         condition: service_healthy
     ports:
-      - "80:80"
-      - "443:443"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
     environment:
       API_DOMAIN: "${API_DOMAIN:-api.localhost}"
       MCP_DOMAIN: "${MCP_DOMAIN:-mcp.localhost}"
@@ -101,5 +141,6 @@ networks:
     driver: bridge
 
 volumes:
+  audit_data:
   caddy_data:
   caddy_config:

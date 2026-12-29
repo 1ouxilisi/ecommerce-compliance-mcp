@@ -1,7 +1,7 @@
 {
-  "rule_version": "v1.6",
-  "update_date": "2026-12-08",
-  "source": "livestream-compliance-guard rules.v1.json + plugins: cosmetics, food",
+  "rule_version": "v1.7",
+  "update_date": "2026-12-18",
+  "source": "livestream-compliance-guard rules.v1.json + plugins: cosmetics, food；v1.7 补地位类表述（首个/独创/独家/领先/国民）",
   "rule_groups": [
     {
       "type": "absolute_term",
@@ -52,7 +52,18 @@
         "史上最低",
         "史上最便宜",
         "全网最便宜",
-        "全球最低"
+        "全球最低",
+        "首个",
+        "首创",
+        "独创",
+        "独家",
+        "独家配方",
+        "冠军",
+        "领导品牌",
+        "领先品牌",
+        "遥遥领先",
+        "绝版",
+        "孤品"
       ],
       "patterns": [
         "100\\s*%",
@@ -470,7 +481,10 @@
         "检测报告",
         "质检报告",
         "官方授权",
-        "专柜正品"
+        "专柜正品",
+        "领先",
+        "国民品牌",
+        "国民好物"
       ],
       "patterns": [],
       "description": "认证、专利、检测、专家推荐、品牌授权类表述需能出示证书、报告编号或授权文件；无法举证即删除，改为可核验的客观描述。"

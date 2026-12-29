@@ -1,22 +1,27 @@
-"""FastAPI 入口：单条检测、批量检测与规则查询。"""
+"""FastAPI 入口：单条检测、批量检测、规则查询与审计摘要。"""
 
 from __future__ import annotations
 
 import logging
 import os
+import tempfile
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from . import __version__
+from .audit import AuditExportStreamError, AuditLog, hash_texts, sanitize_request_id, utc_now
+from .auth import ApiKeyStore
 from .engine import ComplianceEngine, load_rules
 from .metrics import Metrics
-from .ratelimit import SlidingWindowLimiter
+from .ratelimit import RateLimiterPool
 from .schemas import BatchCheckRequest, CheckOptions, CheckRequest
 from .service import CheckInputError, build_batch_result, rules_summary, validate_text
 
@@ -52,51 +57,78 @@ async def lifespan(app: FastAPI):
     app.state.engine = ComplianceEngine(ruleset)
     app.state.max_text_length = _env_int("MAX_TEXT_LENGTH", 5000)
     app.state.max_batch_size = _env_int("MAX_BATCH_SIZE", 50)
-    app.state.api_key = os.getenv("API_KEY", "").strip()
-    app.state.limiter = SlidingWindowLimiter(_env_int("RATE_LIMIT_PER_MINUTE", 10))
+    app.state.key_store = ApiKeyStore.from_env()
+    app.state.limiters = RateLimiterPool(_env_int("RATE_LIMIT_PER_MINUTE", 10))
+    app.state.audit = AuditLog(os.getenv("AUDIT_LOG_PATH", "").strip())
     app.state.metrics = Metrics()
     logger.info(
-        "rules loaded: version=%s groups=%d keywords=%d",
+        "rules loaded: version=%s groups=%d keywords=%d auth_enabled=%s audit_enabled=%s audit_fail_closed=%s",
         ruleset.version,
         len(ruleset.groups),
         ruleset.keyword_count,
+        app.state.key_store.enabled,
+        app.state.audit.enabled,
+        app.state.audit.fail_closed,
     )
     yield
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+_DOCS_ENABLED = _env_bool("DOCS_ENABLED", True)
 
 app = FastAPI(
     title="电商直播话术合规校验服务",
     description="面向智能体与自动化营销流程的营销话术前置风险预审接口。",
     version=__version__,
+    docs_url="/docs" if _DOCS_ENABLED else None,
+    redoc_url="/redoc" if _DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _DOCS_ENABLED else None,
     lifespan=lifespan,
 )
 
 
 @app.middleware("http")
-async def api_key_guard(request: Request, call_next):
-    """设置 API_KEY 环境变量后，对 /api/* 启用 X-API-Key 校验。"""
-    api_key = getattr(request.app.state, "api_key", "")
+async def access_guard(request: Request, call_next):
+    """统一处理 X-API-Key 鉴权与限流：优先按租户配额，未启用鉴权时按 IP。"""
     path = request.url.path
-    if api_key and (path.startswith("/api/") or path == "/metrics"):
-        if request.headers.get("x-api-key") != api_key:
+    entry = None
+    store: ApiKeyStore | None = getattr(request.app.state, "key_store", None)
+
+    if store is not None and store.enabled and (path.startswith("/api/") or path == "/metrics"):
+        entry = store.authenticate(request.headers.get("x-api-key"))
+        if entry is None:
             return error_response(1004, "unauthorized", status_code=401)
-    return await call_next(request)
+    request.state.api_key = entry
 
+    # 多租户模式下，全局运行指标仅 admin 可读；未启用鉴权时保持开放。
+    if path == "/metrics" and entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
 
-@app.middleware("http")
-async def rate_limit_guard(request: Request, call_next):
-    """单实例滑动窗口限流，默认 10 次/分钟/IP；RATE_LIMIT_PER_MINUTE=0 关闭。"""
-    limiter: SlidingWindowLimiter | None = getattr(request.app.state, "limiter", None)
-    if limiter is not None and request.url.path.startswith("/api/"):
-        client_host = request.client.host if request.client else "unknown"
-        allowed, retry_after = limiter.hit(client_host)
-        if not allowed:
-            return error_response(
-                1003,
-                "rate limit exceeded",
-                status_code=429,
-                headers={"Retry-After": str(retry_after)},
-            )
+    # 限流覆盖 ecommerce 业务接口；/api/v1/audit/summary 仅做鉴权，不占用租户检测配额。
+    if path.startswith("/api/v1/ecommerce/"):
+        pool: RateLimiterPool | None = getattr(request.app.state, "limiters", None)
+        if pool is not None:
+            if entry is not None:
+                scope_key = f"tenant:{entry.tenant}"
+                override = entry.rate_limit
+            else:
+                client_host = request.client.host if request.client else "unknown"
+                scope_key = f"ip:{client_host}"
+                override = None
+            allowed, retry_after = pool.hit(scope_key, override)
+            if not allowed:
+                return error_response(
+                    1003,
+                    "rate limit exceeded",
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                )
     return await call_next(request)
 
 
@@ -156,7 +188,19 @@ async def root() -> dict[str, Any]:
 @app.get("/healthz")
 async def healthz(request: Request) -> dict[str, Any]:
     ruleset = request.app.state.engine.ruleset
-    return {"status": "ok", "service_version": __version__, **ruleset.metadata()}
+    audit: AuditLog | None = getattr(request.app.state, "audit", None)
+    audit_health = audit.health() if audit is not None else {
+        "enabled": False,
+        "configured": False,
+        "healthy": True,
+        "fail_closed": False,
+    }
+    return {
+        "status": "ok" if audit_health["healthy"] else "degraded",
+        "service_version": __version__,
+        **ruleset.metadata(),
+        "audit": audit_health,
+    }
 
 
 @app.get("/metrics", include_in_schema=False)
@@ -164,6 +208,24 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
     metrics: Metrics = request.app.state.metrics
     snapshot = metrics.snapshot()
     meta = request.app.state.engine.ruleset.metadata()
+    audit: AuditLog | None = getattr(request.app.state, "audit", None)
+    audit_status = audit.status() if audit is not None else {
+        "enabled": False,
+        "healthy": True,
+        "fail_closed": False,
+        "signing_configured": False,
+        "trusted_public_key_count": 0,
+        "revoked_key_count": 0,
+        "revocation_list_configured": False,
+        "revocation_list_version": None,
+        "revocation_list_load_count": 0,
+        "anchor_history_configured": False,
+        "records_written": 0,
+        "write_failures": 0,
+        "anchor_writes": 0,
+        "anchor_failures": 0,
+        "consecutive_failures": 0,
+    }
     lines = [
         "# HELP ecommerce_compliance_http_requests_total Total HTTP requests.",
         "# TYPE ecommerce_compliance_http_requests_total counter",
@@ -185,12 +247,120 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_info Service build information.",
         "# TYPE ecommerce_compliance_info gauge",
         f'ecommerce_compliance_info{{version="{__version__}",rule_version="{meta["rule_version"]}"}} 1',
+        "# HELP ecommerce_compliance_audit_enabled Whether audit logging is enabled.",
+        "# TYPE ecommerce_compliance_audit_enabled gauge",
+        f"ecommerce_compliance_audit_enabled {int(bool(audit_status['enabled']))}",
+        "# HELP ecommerce_compliance_audit_healthy Whether audit runtime is healthy (no consecutive write failures).",
+        "# TYPE ecommerce_compliance_audit_healthy gauge",
+        f"ecommerce_compliance_audit_healthy {int(bool(audit_status['healthy']))}",
+        "# HELP ecommerce_compliance_audit_fail_closed Whether audit failures reject successful check responses.",
+        "# TYPE ecommerce_compliance_audit_fail_closed gauge",
+        f"ecommerce_compliance_audit_fail_closed {int(bool(audit_status['fail_closed']))}",
+        "# HELP ecommerce_compliance_audit_signing_configured Whether the Ed25519 audit signing key is loaded.",
+        "# TYPE ecommerce_compliance_audit_signing_configured gauge",
+        f"ecommerce_compliance_audit_signing_configured {int(bool(audit_status['signing_configured']))}",
+        "# HELP ecommerce_compliance_audit_trusted_public_keys Number of additional trusted Ed25519 public keys for anchor verification/rotation.",
+        "# TYPE ecommerce_compliance_audit_trusted_public_keys gauge",
+        f"ecommerce_compliance_audit_trusted_public_keys {int(audit_status.get('trusted_public_key_count', 0))}",
+        "# HELP ecommerce_compliance_audit_revoked_keys Number of revoked Ed25519 signing key IDs.",
+        "# TYPE ecommerce_compliance_audit_revoked_keys gauge",
+        f"ecommerce_compliance_audit_revoked_keys {int(audit_status.get('revoked_key_count', 0))}",
+        "# HELP ecommerce_compliance_audit_revocation_list_configured Whether a signed revocation list is configured.",
+        "# TYPE ecommerce_compliance_audit_revocation_list_configured gauge",
+        f"ecommerce_compliance_audit_revocation_list_configured {int(bool(audit_status.get('revocation_list_configured', False)))}",
+        "# HELP ecommerce_compliance_audit_revocation_list_version Currently loaded signed revocation list crl_version (0 if none).",
+        "# TYPE ecommerce_compliance_audit_revocation_list_version gauge",
+        f"ecommerce_compliance_audit_revocation_list_version {int(audit_status.get('revocation_list_version') or 0)}",
+        "# HELP ecommerce_compliance_audit_revocation_list_loads_total Successful signed revocation list loads in this process.",
+        "# TYPE ecommerce_compliance_audit_revocation_list_loads_total counter",
+        f"ecommerce_compliance_audit_revocation_list_loads_total {int(audit_status.get('revocation_list_load_count', 0))}",
+        "# HELP ecommerce_compliance_audit_anchor_history_configured Whether an append-only anchor history journal is configured.",
+        "# TYPE ecommerce_compliance_audit_anchor_history_configured gauge",
+        f"ecommerce_compliance_audit_anchor_history_configured {int(bool(audit_status.get('anchor_history_configured', False)))}",
+        "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
+        "# TYPE ecommerce_compliance_audit_records_written_total counter",
+        f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",
+        "# HELP ecommerce_compliance_audit_write_failures_total Audit append failures in this process.",
+        "# TYPE ecommerce_compliance_audit_write_failures_total counter",
+        f"ecommerce_compliance_audit_write_failures_total {int(audit_status['write_failures'])}",
+        "# HELP ecommerce_compliance_audit_anchor_writes_total Successful anchor updates in this process.",
+        "# TYPE ecommerce_compliance_audit_anchor_writes_total counter",
+        f"ecommerce_compliance_audit_anchor_writes_total {int(audit_status['anchor_writes'])}",
+        "# HELP ecommerce_compliance_audit_anchor_failures_total Anchor update failures in this process.",
+        "# TYPE ecommerce_compliance_audit_anchor_failures_total counter",
+        f"ecommerce_compliance_audit_anchor_failures_total {int(audit_status['anchor_failures'])}",
+        "# HELP ecommerce_compliance_audit_consecutive_failures Consecutive audit write or anchor failures.",
+        "# TYPE ecommerce_compliance_audit_consecutive_failures gauge",
+        f"ecommerce_compliance_audit_consecutive_failures {int(audit_status['consecutive_failures'])}",
     ]
     return PlainTextResponse("\n".join(lines) + "\n")
 
 
+def _request_id(request: Request) -> str:
+    return sanitize_request_id(request.headers.get("x-request-id"))
+
+
+def _hash_texts(texts: list[str]) -> str:
+    return hash_texts(texts)
+
+
+def _audit_check(
+    request: Request,
+    *,
+    endpoint: str,
+    texts: list[str],
+    data: dict[str, Any] | None,
+    code: int,
+    options: CheckOptions,
+    started: float,
+) -> bool:
+    """记录检测审计事件并返回是否成功；只保存文本摘要，不落原文。"""
+    audit: AuditLog | None = getattr(request.app.state, "audit", None)
+    if audit is None or (not audit.enabled and audit.path is None and not audit.fail_closed):
+        return True
+    entry = getattr(request.state, "api_key", None)
+    ruleset = request.app.state.engine.ruleset
+    risk_level = data.get("risk_level") if isinstance(data, dict) else None
+    if endpoint == "batch":
+        hit_count = data.get("total_hits") if isinstance(data, dict) else None
+    else:
+        hit_count = data.get("hit_count") if isinstance(data, dict) else None
+    return audit.record(
+        {
+            "ts": utc_now(),
+            "request_id": _request_id(request),
+            "tenant": entry.tenant if entry is not None else "anonymous",
+            "key_id": entry.key_id if entry is not None else None,
+            "role": entry.role if entry is not None else "anonymous",
+            "client_ip": request.client.host if request.client else "unknown",
+            "transport": "http",
+            "endpoint": endpoint,
+            "status": 200,
+            "code": code,
+            "risk_level": risk_level,
+            "hit_count": hit_count,
+            "rule_version": ruleset.version,
+            "industry": options.industry,
+            "platform": options.platform,
+            "text_count": len(texts),
+            "text_length": sum(len(text) for text in texts),
+            "text_sha256": _hash_texts(texts),
+            "latency_ms": round((time.perf_counter() - started) * 1000, 3),
+        }
+    )
+
+
+def _audit_rejection(request: Request, recorded: bool) -> JSONResponse | None:
+    """失败关闭模式下，审计写入失败时拒绝返回检测成功结果。"""
+    audit: AuditLog | None = getattr(request.app.state, "audit", None)
+    if not recorded and audit is not None and audit.fail_closed:
+        return error_response(1006, "audit unavailable", status_code=503)
+    return None
+
+
 @app.post("/api/v1/ecommerce/compliance/check")
 async def check(payload: CheckRequest, request: Request) -> Any:
+    covered_at = time.perf_counter()
     text = payload.text
     max_length: int = request.app.state.max_text_length
     options = payload.options or CheckOptions()
@@ -204,14 +374,30 @@ async def check(payload: CheckRequest, request: Request) -> Any:
             platform=options.platform,
         )
     except CheckInputError as exc:
+        _audit_check(
+            request, endpoint="check", texts=[text], data=None, code=1001,
+            options=options, started=covered_at,
+        )
         return error_response(1001, str(exc))
     except ValueError as exc:
+        _audit_check(
+            request, endpoint="check", texts=[text], data=None, code=1002,
+            options=options, started=covered_at,
+        )
         return error_response(1002, str(exc))
+    recorded = _audit_check(
+        request, endpoint="check", texts=[text], data=data, code=0,
+        options=options, started=covered_at,
+    )
+    rejected = _audit_rejection(request, recorded)
+    if rejected is not None:
+        return rejected
     return {"code": 0, "msg": "success", "data": data}
 
 
 @app.post("/api/v1/ecommerce/compliance/check/batch")
 async def check_batch(payload: BatchCheckRequest, request: Request) -> Any:
+    covered_at = time.perf_counter()
     options = payload.options or CheckOptions()
     try:
         data = build_batch_result(
@@ -224,9 +410,24 @@ async def check_batch(payload: BatchCheckRequest, request: Request) -> Any:
             platform=options.platform,
         )
     except CheckInputError as exc:
+        _audit_check(
+            request, endpoint="batch", texts=payload.texts, data=None, code=1001,
+            options=options, started=covered_at,
+        )
         return error_response(1001, str(exc))
     except ValueError as exc:
+        _audit_check(
+            request, endpoint="batch", texts=payload.texts, data=None, code=1002,
+            options=options, started=covered_at,
+        )
         return error_response(1002, str(exc))
+    recorded = _audit_check(
+        request, endpoint="batch", texts=payload.texts, data=data, code=0,
+        options=options, started=covered_at,
+    )
+    rejected = _audit_rejection(request, recorded)
+    if rejected is not None:
+        return rejected
     return {"code": 0, "msg": "success", "data": data}
 
 
@@ -236,4 +437,172 @@ async def get_rules(request: Request) -> dict[str, Any]:
         "code": 0,
         "msg": "success",
         "data": rules_summary(request.app.state.engine.ruleset),
+    }
+
+
+@app.get("/api/v1/audit/status")
+async def audit_status(request: Request) -> Any:
+    """返回当前进程审计运行时状态与写入计数；多租户模式下仅 admin 可调用。"""
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
+    audit: AuditLog = request.app.state.audit
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": audit.status(),
+    }
+
+
+@app.get("/api/v1/audit/summary")
+async def audit_summary(
+    request: Request,
+    hours: int = Query(default=24, ge=1, le=168),
+    tenant: str | None = Query(default=None, max_length=64),
+) -> Any:
+    audit: AuditLog = request.app.state.audit
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        if tenant not in (None, "", "all") and tenant != entry.tenant:
+            return error_response(1005, "forbidden", status_code=403)
+        scoped_tenant: str | None = entry.tenant
+    else:
+        scoped_tenant = None if tenant in (None, "", "all") else tenant
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": audit.summary(hours=hours, tenant=scoped_tenant),
+    }
+
+
+@app.get("/api/v1/audit/entries")
+async def audit_entries(
+    request: Request,
+    hours: int = Query(default=24, ge=1, le=720),
+    tenant: str | None = Query(default=None, max_length=64),
+    endpoint: str | None = Query(default=None, max_length=64),
+    risk_level: str | None = Query(default=None, max_length=32),
+    status: int | None = Query(default=None, ge=0, le=999),
+    request_id: str | None = Query(default=None, max_length=64),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> Any:
+    """分页检索审计明细（最新在前）；tenant 角色仅可查看本租户记录。"""
+    audit: AuditLog = request.app.state.audit
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        if tenant not in (None, "", "all") and tenant != entry.tenant:
+            return error_response(1005, "forbidden", status_code=403)
+        scoped_tenant: str | None = entry.tenant
+    else:
+        scoped_tenant = None if tenant in (None, "", "all") else tenant
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": audit.query(
+            hours=hours,
+            tenant=scoped_tenant,
+            endpoint=endpoint or None,
+            risk_level=risk_level or None,
+            status=status,
+            request_id=request_id or None,
+            offset=offset,
+            limit=limit,
+        ),
+    }
+
+
+@app.get("/api/v1/audit/verify")
+async def audit_verify(request: Request) -> Any:
+    """校验审计日志哈希链完整性；多租户模式下仅 admin 可调用。"""
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
+    audit: AuditLog = request.app.state.audit
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": audit.verify(),
+    }
+
+
+@app.get("/api/v1/audit/export")
+async def audit_export(request: Request) -> Any:
+    """导出完整审计证据包（含带签名 manifest 与全部条目）；多租户模式下仅 admin 可调用。"""
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
+    audit: AuditLog = request.app.state.audit
+    actor = entry.tenant if entry is not None else "anonymous"
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": audit.export_bundle(generated_by=actor),
+    }
+
+
+@app.get("/api/v1/audit/export/stream")
+async def audit_export_stream(request: Request) -> Any:
+    """流式导出审计证据包（NDJSON）：内存不随条目总量增长；多租户模式下仅 admin 可调用。"""
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
+    audit: AuditLog = request.app.state.audit
+    actor = entry.tenant if entry is not None else "anonymous"
+    fd, raw_path = tempfile.mkstemp(prefix="frame-audit-export-", suffix=".ndjson")
+    os.close(fd)
+    path = Path(raw_path)
+
+    def cleanup() -> None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+    try:
+        audit.spool_export_stream(path, generated_by=actor)
+    except AuditExportStreamError as exc:
+        cleanup()
+        logger.warning("audit export stream failed: %s", exc)
+        return error_response(5000, "internal server error", status_code=500)
+    except Exception:
+        cleanup()
+        logger.exception("audit export stream failed unexpectedly")
+        return error_response(5000, "internal server error", status_code=500)
+
+    def iterate() -> Any:
+        try:
+            with path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            cleanup()
+
+    return StreamingResponse(
+        iterate(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Audit-Stream-Version": "1",
+            "Content-Disposition": 'attachment; filename="audit-export.ndjson"',
+        },
+        background=BackgroundTask(cleanup),
+    )
+
+
+@app.get("/api/v1/audit/checkpoint")
+async def audit_checkpoint(request: Request) -> Any:
+    """导出紧凑的审计链头检查点（带签名，供外部留存并离线防完整回滚）；仅 admin 可调用。"""
+    entry = getattr(request.state, "api_key", None)
+    if entry is not None and entry.role != "admin":
+        return error_response(1005, "forbidden", status_code=403)
+    audit: AuditLog = request.app.state.audit
+    actor = entry.tenant if entry is not None else "anonymous"
+    return {
+        "code": 0,
+        "msg": "success",
+        "data": audit.export_checkpoint(generated_by=actor),
     }

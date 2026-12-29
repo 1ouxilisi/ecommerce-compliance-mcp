@@ -13,9 +13,9 @@ def engine() -> ComplianceEngine:
 
 
 def test_rules_metadata(engine: ComplianceEngine) -> None:
-    assert engine.ruleset.version == "v1.6"
+    assert engine.ruleset.version == "v1.7"
     assert len(engine.ruleset.groups) == 24
-    assert engine.ruleset.keyword_count == 371
+    assert engine.ruleset.keyword_count == 385
     assert engine.ruleset.pattern_count == 34
     assert engine.ruleset.industries == ("cosmetics", "food", "general", "jadeite")
     assert set(engine.ruleset.platforms) == {"douyin", "kuaishou", "shipinhao", "taobao"}

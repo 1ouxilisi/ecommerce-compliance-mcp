@@ -53,9 +53,9 @@ def test_batch_tool_reports_bad_index() -> None:
 def test_list_rules_tool() -> None:
     data = mcp_server.list_compliance_rules()
 
-    assert data["rule_version"] == "v1.6"
+    assert data["rule_version"] == "v1.7"
     assert data["group_count"] == 24
-    assert data["keyword_count"] == 371
+    assert data["keyword_count"] == 385
     assert data["pattern_count"] == 34
 
 

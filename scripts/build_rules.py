@@ -79,8 +79,8 @@ def main() -> None:
     parser.add_argument("--core", required=True)
     parser.add_argument("--plugins", nargs="*", default=[])
     parser.add_argument("--out", required=True)
-    parser.add_argument("--version", default="v1.6")
-    parser.add_argument("--date", default="2026-12-08")
+    parser.add_argument("--version", default="v1.7")
+    parser.add_argument("--date", default="2026-12-18")
     args = parser.parse_args()
 
     core = json.loads(Path(args.core).read_text(encoding="utf-8"))

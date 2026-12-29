@@ -5,6 +5,10 @@
 {$API_DOMAIN:api.localhost} {
 	encode gzip zstd
 
+	# 生产入口不暴露交互式接口文档（应用侧同时支持 DOCS_ENABLED=0 关闭）
+	@apidocs path /docs /docs/* /redoc /redoc/* /openapi.json
+	respond @apidocs 404
+
 	reverse_proxy api:8000
 
 	header {

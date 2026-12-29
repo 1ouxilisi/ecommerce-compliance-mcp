@@ -1,0 +1,125 @@
+[Unit]
+Description=FramePilot transparency log monitor scheduler
+Documentation=https://github.com/framepilot/ecommerce-compliance-mcp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=framepilot
+Group=framepilot
+WorkingDirectory=/opt/ecommerce-compliance-mcp
+EnvironmentFile=/etc/framepilot/transparency-monitor.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+# FP_MONITOR_ARGS 由 EnvironmentFile 提供：--log-id、--log-public-key、--mirror、
+# 可选 --attestation-key / --alert-file / --state-file / --alert-webhook /
+# --alert-signing-key / --alert-delivery-log 等。--interval 之外的循环
+# 退出策略、--max-runs、--stop-on-failure 可在 FP_MONITOR_ARGS 中追加。
+ExecStart=/bin/sh -c 'exec /opt/ecommerce-compliance-mcp/.venv/bin/python /opt/ecommerce-compliance-mcp/scripts/transparency_log_monitor_scheduler.py --report-dir /var/lib/framepilot/transparency-monitor/runs --interval 300 --monitor-timeout 180 $FP_MONITOR_ARGS'
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=200
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/framepilot/transparency-monitor
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+# v0.5.46 可选：独立运行接收服务（示例，按需拆分为单独 unit/容器）
+# ExecStart=/usr/bin/python3 /opt/framepilot/scripts/monitor_alert_receiver.py --listen 127.0.0.1:18446 \
+#   --public-key /etc/framepilot/transparency-monitor/monitor_alert_signing_ed25519_public.pem \
+#   --receipt-key /etc/framepilot/transparency-monitor/monitor_alert_receipt_ed25519_private.pem \
+#   --ledger /var/lib/framepilot/transparency-monitor/runs/alert_receiver_ledger.jsonl \
+#   --receipt-dir /var/lib/framepilot/transparency-monitor/runs/alert_receipts
+
+# v0.5.47 可选：接收服务签名检查点（默认 <ledger>.checkpoint.json）与已有账本迁移
+# 启动命令追加：--checkpoint /var/lib/framepilot/transparency-monitor/runs/alert_receiver_ledger.jsonl.checkpoint.json
+# 迁移命令：/usr/bin/python3 /opt/framepilot/scripts/monitor_alert_receiver.py \
+#   --receipt-key /etc/framepilot/transparency-monitor/monitor_alert_receipt_ed25519_private.pem \
+#   --ledger /var/lib/framepilot/transparency-monitor/runs/alert_receiver_ledger.jsonl \
+#   --init-checkpoint
+
+# v0.5.48 可选：告警接收检查点独立见证服务（建议部署在独立主机/独立信任域）
+# 启动见证服务：/usr/bin/python3 /opt/framepilot/scripts/monitor_alert_checkpoint_witness.py \
+#   --listen 127.0.0.1:18448 --witness-id framepilot-checkpoint-witness \
+#   --witness-key /etc/framepilot/transparency-monitor/checkpoint_witness_ed25519_private.pem \
+#   --receiver-public-key /etc/framepilot/transparency-monitor/monitor_alert_receipt_ed25519_public.pem \
+#   --state /var/lib/framepilot/transparency-monitor/runs/alert_receiver_witness_state.json
+# 接收服务追加：--witness-url http://127.0.0.1:18448 --witness-id framepilot-checkpoint-witness \
+#   --witness-public-key /etc/framepilot/transparency-monitor/checkpoint_witness_ed25519_public.pem
+# 既有非空接收账本首次迁移到见证服务时可一次性追加 --witness-bootstrap
+
+# v0.5.49 可选：告警接收检查点多见证严格多数法定人数（至少 3 个独立见证、quorum=2 等）
+# 接收服务追加：--witness-set-config /etc/framepilot/transparency-monitor/witness_set.json \
+#   --witness-receipt-dir /var/lib/framepilot/transparency-monitor/runs/witness_receipts
+# 离线核验：/usr/bin/python3 /opt/framepilot/scripts/verify_monitor_alert_checkpoint_witness_set.py \
+#   --config /etc/framepilot/transparency-monitor/witness_set.json --receipts-dir /var/lib/framepilot/transparency-monitor/runs/witness_receipts \
+#   --receiver-public-key /etc/framepilot/transparency-monitor/monitor_alert_receipt_ed25519_public.pem \
+#   --checkpoint /var/lib/framepilot/transparency-monitor/runs/alert_receiver_checkpoint.json
+# 多见证配置与旧单见证 --witness-url/--witness-public-key/--witness-id 互斥
+
+# v0.5.50 可选：多见证集合策略签名与策略序列防降级（策略公钥需与配置分开钉扎）
+# 接收服务追加：--witness-set-policy /etc/framepilot/transparency-monitor/witness_set_policy.json \
+#   --witness-set-policy-public-key /etc/framepilot/transparency-monitor/witness_set_policy_ed25519_public.pem \
+#   --witness-set-policy-state /var/lib/framepilot/transparency-monitor/runs/witness_set_policy_state.json
+# 离线核验追加：--policy /etc/framepilot/transparency-monitor/witness_set_policy.json \
+#   --policy-public-key /etc/framepilot/transparency-monitor/witness_set_policy_ed25519_public.pem \
+#   --expect-policy-id framepilot-witness-policy --expect-policy-sequence 1
+
+# v0.5.51 可选：多见证策略签名密钥信任集（与单公钥参数互斥，接收端仅接受 active 密钥签名）
+# 接收服务追加：--witness-set-policy-trust-config /etc/framepilot/transparency-monitor/witness_set_policy_trust.json
+# 离线核验追加：--policy-trust-config /etc/framepilot/transparency-monitor/witness_set_policy_trust.json \
+#   [--require-active-policy-signer]（默认允许历史 previous_public_only 验签，始终拒绝 revoked/未知密钥）
+
+# v0.5.52 可选：多见证策略签名密钥信任集离线签名信封（低序列回滚/同序列分叉失败关闭）
+# 接收服务追加：--witness-set-policy-trust-bundle /etc/framepilot/transparency-monitor/witness_set_policy_trust_bundle.json \
+#   --witness-set-policy-trust-bundle-public-key /etc/framepilot/transparency-monitor/policy_trust_bundle_public.pem
+# 离线核验追加：--policy-trust-bundle <bundle.json> --policy-trust-bundle-public-key <bundle_public.pem> \
+#   [--expect-policy-trust-bundle-id <id>] [--expect-policy-trust-bundle-sequence <n>]
+
+# v0.5.53 可选：信任集信封签名密钥多公钥信任根（轮换/吊销失败关闭）
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-config /etc/framepilot/transparency-monitor/policy_trust_bundle_trust_config.json \
+# 离线核验追加：--policy-trust-bundle-trust-config <trust_root.json> [--require-active-policy-trust-bundle-signer]
+
+# v0.5.54 可选：信任根文件 Ed25519 离线签名与钉扎根公钥（失败关闭）
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-config-signature <trust_signature.json> \
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-public-key <trust_root_public.pem> \
+# 接收服务可选追加：--require-signed-witness-set-policy-trust-bundle-trust-config \
+# 离线核验追加：--policy-trust-bundle-trust-config-signature <trust_signature.json> --policy-trust-bundle-trust-root-public-key <trust_root_public.pem> [--require-signed-policy-trust-bundle-trust-config]
+
+# v0.5.55 可选：信任根签名根公钥策略配置（轮换/吊销/严格 active）
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-config <trust_root_config.json> \
+# 接收服务可选追加：--require-active-witness-set-policy-trust-bundle-trust-root \
+# 离线核验追加：--policy-trust-bundle-trust-root-config <trust_root_config.json> [--require-active-policy-trust-bundle-trust-root]
+
+# v0.5.56 可选：信任根公钥策略配置序列链与防回滚状态
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-state <trust_root_state.json> \
+# 离线核验追加：--policy-trust-bundle-trust-root-state <trust_root_state.json>
+
+# v0.5.57 可选：根策略配置防回滚状态外部签名锚（需先用无锚模式完成本地状态引导）
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-state-anchor <anchor.json> \
+#               --witness-set-policy-trust-bundle-trust-root-state-anchor-signature <anchor_signature.json> \
+# 离线核验追加：--policy-trust-bundle-trust-root-state-anchor <anchor.json> --policy-trust-bundle-trust-root-state-anchor-signature <anchor_signature.json>
+
+# v0.5.58 可选：外部锚序列链持久化防回滚状态（需用独立锚状态文件先引导/生成）
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-state-anchor-state <anchor_state.json> \
+# 离线核验追加：--policy-trust-bundle-trust-root-state-anchor-state <anchor_state.json>
+
+# v0.5.59 可选：外部锚严格 active 根钥与部署级钉扎
+# 接收服务严格模式追加：--require-active-witness-set-policy-trust-bundle-trust-root \
+# 接收服务钉扎追加：--witness-set-policy-trust-bundle-trust-root-state-anchor-min-sequence <N> --witness-set-policy-trust-bundle-trust-root-state-anchor-expect-sha256 <HEX> \
+
+# v0.5.60 可选：部署级锚钉扎策略离线签名与防回滚状态
+# 接收服务策略追加：--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy <policy.json> --witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-signature <policy_sig.json> --witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-state <policy_state.json> \
+
+# v0.5.61 可选：锚钉扎策略状态外部签名锚（需配合 --witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy 及其签名/状态）
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor <pin_policy_state_anchor.json> \
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-signature <pin_policy_state_anchor.sig.json> \
+# 离线核验追加：--policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor <pin_policy_state_anchor.json> --policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-signature <pin_policy_state_anchor.sig.json>
+
+# v0.5.62 可选：策略状态外部锚序列链持久化防回滚状态（需用独立锚状态文件先引导/生成）
+# 接收服务追加：--witness-set-policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-state <pin_anchor_state.json> \
+# 离线核验追加：--policy-trust-bundle-trust-root-state-anchor-pin-policy-state-anchor-state <pin_anchor_state.json>

@@ -36,3 +36,21 @@ class SlidingWindowLimiter:
         stale = [key for key, queue in self._hits.items() if not queue or now - queue[-1] >= self.window_seconds]
         for key in stale:
             self._hits.pop(key, None)
+
+
+class RateLimiterPool:
+    """按配额档位复用 SlidingWindowLimiter，支持租户级 rate_limit 覆盖。"""
+
+    def __init__(self, default_limit: int) -> None:
+        self.default_limit = default_limit
+        self._limiters: dict[int, SlidingWindowLimiter] = {}
+
+    def hit(self, key: str, limit_override: int | None = None) -> tuple[bool, int]:
+        effective = self.default_limit if limit_override is None else limit_override
+        if effective <= 0:
+            return True, 0
+        limiter = self._limiters.get(effective)
+        if limiter is None:
+            limiter = SlidingWindowLimiter(effective)
+            self._limiters[effective] = limiter
+        return limiter.hit(key)

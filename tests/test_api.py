@@ -71,10 +71,10 @@ def test_healthz(client: TestClient) -> None:
     body = client.get("/healthz").json()
 
     assert body["status"] == "ok"
-    assert body["service_version"] == "0.4.1"
-    assert body["rule_version"] == "v1.6"
+    assert body["service_version"] == "0.5.62"
+    assert body["rule_version"] == "v1.7"
     assert body["groups"] == 24
-    assert body["keywords"] == 371
+    assert body["keywords"] == 385
     assert body["patterns"] == 34
 
 
@@ -151,9 +151,9 @@ def test_rules_endpoint(client: TestClient) -> None:
 
     assert body["code"] == 0
     data = body["data"]
-    assert data["rule_version"] == "v1.6"
+    assert data["rule_version"] == "v1.7"
     assert data["group_count"] == 24
-    assert data["keyword_count"] == 371
+    assert data["keyword_count"] == 385
     assert data["pattern_count"] == 34
     assert len(data["groups"]) == 24
     assert all(

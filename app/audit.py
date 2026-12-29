@@ -1,0 +1,2044 @@
+"""JSONL 合规审计留痕：只记录文本摘要与判定结果，不落原文。
+
+每条记录额外写入 `seq`、`prev_hash`、`entry_hash` 形成防篡改哈希链；
+可选配置 `AUDIT_HMAC_KEY` 后改用 HMAC-SHA256（推荐生产环境 API/MCP 共用同一密钥）。
+追加与校验通过旁路 `.lock` 文件加跨进程文件锁，避免 API 与 MCP 两个容器并发写入时竞态。
+可选配置 `AUDIT_MAX_BYTES` 后按大小轮转为 `audit.jsonl.00000001`… 归档段，新写入记录跨段延续同一哈希链。
+`summary()` 与 `query()` 都会跨全部归档段和当前文件读取，便于按租户/端点/风险等级等条件检索审计明细。
+可选配置 `AUDIT_ANCHOR_PATH` 后，每条记录写入/轮转完成后原子更新独立锚点文件（最新 `seq`/`head_hash`，配置 `AUDIT_HMAC_KEY` 时带签名）；`verify()` 会对比锚点，检出尾部截断、当前文件被删或整链重写。
+可选配置 `AUDIT_ANCHOR_HISTORY_PATH` 后，每次锚点更新同时向独立 JSONL 追加锚点快照并形成历史哈希链；`verify()` 校验历史链完整性，并检出锚点/审计链一起被回滚到旧快照。
+`export_bundle()` 在同一读锁下导出全部解析条目与带签名的 manifest（计数、链头、分段统计、锚点与锚点历史状态），供 `scripts/verify_audit_bundle.py` 离线验签。
+可选配置 Ed25519 私钥（`AUDIT_SIGNING_PRIVATE_KEY_PATH` 或 `AUDIT_SIGNING_PRIVATE_KEY`）后，manifest 与锚点改用 Ed25519 非对称签名，
+manifest 暴露公钥与 `key_id`，离线验签只需公钥即可验证，无需把签名私钥交给外部审计方。
+`status()` 暴露进程内审计运行时计数与健康状态；配置 `AUDIT_FAIL_CLOSED=1` 后，审计写入或锚点更新失败时调用方应拒绝返回检测成功结果。
+可选配置 Ed25519 签名的吊销列表（`AUDIT_SIGNING_REVOCATION_LIST_PATH` + `AUDIT_SIGNING_REVOCATION_PUBLIC_KEY` / `_PATH`）后，
+运行期按文件 stat 变更热加载并校验签发方签名、`crl_version` 单调递增、同版本内容一致与 `next_update` 未过期；失败关闭且保留上次有效状态。
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import uuid
+from collections import Counter, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+if os.name == "nt":  # pragma: no cover - 平台分支
+    import msvcrt
+else:  # pragma: no cover - 平台分支
+    import fcntl
+
+logger = logging.getLogger("ecommerce_compliance.audit")
+
+
+class AuditExportStreamError(Exception):
+    """流式审计导出临时文件写入失败。"""
+
+
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+GENESIS_HASH = "0" * 64
+MAX_VERIFY_ERRORS = 20
+
+
+def _parse_nonnegative_int(raw: str | None) -> int:
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_bool(raw: str | None, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def sanitize_request_id(value: str | None) -> str:
+    supplied = (value or "").strip()
+    if _REQUEST_ID_RE.fullmatch(supplied):
+        return supplied
+    return uuid.uuid4().hex[:16]
+
+
+def hash_texts(texts: list[str]) -> str:
+    serialized = json.dumps(texts, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _path_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _interprocess_lock(lock_path: Path) -> Iterator[None]:
+    """对旁路锁文件加排他锁；同一进程内由 _path_lock 串行，跨进程由 OS 文件锁串行。"""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            handle.seek(0)
+            if handle.read(1) == b"":
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def _is_seq(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
+
+
+def _compute_entry_hash(entry: dict[str, Any], hmac_key: str = "") -> str:
+    payload = {key: value for key, value in entry.items() if key != "entry_hash"}
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    data = canonical.encode("utf-8")
+    if hmac_key:
+        return hmac.new(hmac_key.encode("utf-8"), data, hashlib.sha256).hexdigest()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _compute_anchor_signature(record: dict[str, Any], hmac_key: str) -> str:
+    unsigned = {key: value for key, value in record.items() if key != "signature"}
+    canonical = json.dumps(unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hmac.new(hmac_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _compute_manifest_signature(manifest: dict[str, Any], hmac_key: str) -> str:
+    unsigned = {key: value for key, value in manifest.items() if key != "signature"}
+    canonical = json.dumps(unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hmac.new(hmac_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _load_ed25519_private_key(raw: str) -> Ed25519PrivateKey:
+    """从 PEM 文本加载 Ed25519 私钥；兼容 env 中的字面 `\\n` 与 base64(PEM)。"""
+    text = raw.strip()
+    if not text:
+        raise ValueError("empty signing key")
+    if "\\n" in text:
+        text = text.replace("\\n", "\n")
+    if "BEGIN" not in text:
+        try:
+            decoded = base64.b64decode(text, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            decoded = ""
+        if "BEGIN" in decoded:
+            text = decoded
+    key = serialization.load_pem_private_key(text.encode("utf-8"), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("audit signing key must be an Ed25519 private key")
+    return key
+
+
+def _ed25519_public_raw(private_key: Ed25519PrivateKey) -> bytes:
+    return private_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+
+
+def _load_ed25519_public_key(raw: str) -> Ed25519PublicKey:
+    """加载可信 Ed25519 公钥：PEM（SubjectPublicKeyInfo）、字面 `\\n` 或 base64 原始 32 字节。"""
+    text = raw.strip()
+    if not text:
+        raise ValueError("empty trusted public key")
+    if "\\n" in text:
+        text = text.replace("\\n", "\n")
+    if "BEGIN" in text:
+        key = serialization.load_pem_public_key(text.encode("utf-8"))
+        if not isinstance(key, Ed25519PublicKey):
+            raise ValueError("trusted public key must be an Ed25519 public key")
+        return key
+    try:
+        key_bytes = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("trusted public key must be PEM or base64 raw 32 bytes") from exc
+    if len(key_bytes) != 32:
+        raise ValueError("trusted Ed25519 raw public key must be 32 bytes")
+    return Ed25519PublicKey.from_public_bytes(key_bytes)
+
+
+def _ed25519_public_b64(public_key: Ed25519PublicKey) -> tuple[bytes, str]:
+    raw = public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return raw, base64.b64encode(raw).decode("ascii")
+
+
+def _parse_trusted_public_key_entries(raw: str) -> list[Any]:
+    """解析可信公钥配置：JSON 数组（字符串或 {key_id, public_key}）、单个对象/字符串，或裸 PEM。"""
+    text = raw.strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return [text]
+    if isinstance(parsed, (str, dict)):
+        return [parsed]
+    if isinstance(parsed, list):
+        return parsed
+    raise ValueError("trusted public keys must be a JSON array, object, string, or PEM")
+
+
+def _parse_revoked_key_ids(raw: str) -> list[str]:
+    """解析吊销 key_id 列表：JSON 字符串数组、单个字符串或逗号分隔字符串。"""
+    text = raw.strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        values: list[Any] = text.split(",")
+    else:
+        if isinstance(parsed, str):
+            values = parsed.split(",")
+        elif isinstance(parsed, list):
+            values = parsed
+        else:
+            raise ValueError("revoked key ids must be a JSON array, string, or comma-separated list")
+    result: list[str] = []
+    for index, item in enumerate(values, start=1):
+        if not isinstance(item, str):
+            raise ValueError(f"revoked key id #{index} must be a string")
+        key_id = item.strip()
+        if not key_id:
+            continue
+        if not _KEY_ID_RE.fullmatch(key_id):
+            raise ValueError(
+                f"revoked key id must match [A-Za-z0-9._:-]{{1,128}}: {key_id!r}"
+            )
+        if key_id not in result:
+            result.append(key_id)
+    return result
+
+
+def _compute_ed25519_signature(payload: dict[str, Any], private_key: Ed25519PrivateKey) -> str:
+    unsigned = {key: value for key, value in payload.items() if key != "signature"}
+    canonical = json.dumps(unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    signature = private_key.sign(canonical.encode("utf-8"))
+    return base64.b64encode(signature).decode("ascii")
+
+
+def _verify_ed25519_signature(
+    payload: dict[str, Any], signature_b64: Any, public_key: Any
+) -> bool:
+    if not isinstance(signature_b64, str) or not signature_b64:
+        return False
+    unsigned = {key: value for key, value in payload.items() if key != "signature"}
+    canonical = json.dumps(unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    try:
+        signature = base64.b64decode(signature_b64, validate=True)
+        if len(signature) != 64:
+            return False
+        public_key.verify(signature, canonical.encode("utf-8"))
+        return True
+    except (InvalidSignature, ValueError, TypeError, binascii.Error):
+        return False
+
+
+def _parse_iso_utc(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} is required")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{field} must be an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field} must include timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _parse_signed_revocation_list(text: str, public_key: Ed25519PublicKey) -> dict[str, Any]:
+    """校验带 Ed25519 签名的吊销列表并返回规范化的字段。"""
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("revocation list is not valid JSON") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("revocation list must be a JSON object")
+    if doc.get("version") != 1:
+        raise ValueError(f"unsupported revocation list format version: {doc.get('version')!r}")
+    crl_version = doc.get("crl_version")
+    if not isinstance(crl_version, int) or isinstance(crl_version, bool) or crl_version < 1:
+        raise ValueError("crl_version must be a positive integer")
+    issued_at = doc.get("issued_at")
+    next_update = doc.get("next_update")
+    issued_dt = _parse_iso_utc(issued_at, "issued_at")
+    next_update_dt = _parse_iso_utc(next_update, "next_update")
+    if next_update_dt <= issued_dt:
+        raise ValueError("next_update must be after issued_at")
+    raw_ids = doc.get("revoked_key_ids")
+    if not isinstance(raw_ids, list):
+        raise ValueError("revoked_key_ids must be an array")
+    revoked: list[str] = []
+    for index, item in enumerate(raw_ids, start=1):
+        if not isinstance(item, str):
+            raise ValueError(f"revoked key id #{index} must be a string")
+        key_id = item.strip()
+        if not _KEY_ID_RE.fullmatch(key_id):
+            raise ValueError(
+                f"revoked key id must match [A-Za-z0-9._:-]{{1,128}}: {key_id!r}"
+            )
+        if key_id not in revoked:
+            revoked.append(key_id)
+    if doc.get("signature_algorithm") != "ed25519":
+        raise ValueError("signature_algorithm must be ed25519")
+    raw_public = public_key.public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    derived_authority_id = f"ed25519:{hashlib.sha256(raw_public).hexdigest()[:16]}"
+    authority_key_id = doc.get("authority_key_id")
+    if authority_key_id is not None:
+        if not isinstance(authority_key_id, str) or authority_key_id != derived_authority_id:
+            raise ValueError("authority_key_id does not match revocation public key")
+    if not _verify_ed25519_signature(doc, doc.get("signature"), public_key):
+        raise ValueError("revocation list signature invalid")
+    return {
+        "version": crl_version,
+        "issued_at": str(issued_at),
+        "next_update": str(next_update),
+        "issued_dt": issued_dt,
+        "next_update_dt": next_update_dt,
+        "revoked_key_ids": sorted(revoked),
+    }
+
+
+def _read_last_nonempty_line(path: Path) -> str | None:
+    """只读取文件末尾一段，避免每次追加审计都全量读盘。"""
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return None
+        with path.open("rb") as handle:
+            position = size
+            buffer = b""
+            chunk_size = 4096
+            while position > 0:
+                step = min(chunk_size, position)
+                position -= step
+                handle.seek(position)
+                buffer = handle.read(step) + buffer
+                stripped = buffer.rstrip(b"\r\n")
+                if b"\n" in stripped:
+                    raw = stripped.rsplit(b"\n", 1)[-1].strip()
+                    return raw.decode("utf-8", errors="replace") if raw else None
+                if position == 0:
+                    raw = stripped.strip()
+                    return raw.decode("utf-8", errors="replace") if raw else None
+    except OSError:
+        return None
+    return None
+
+
+class AuditLog:
+    def __init__(
+        self,
+        path: str = "",
+        hmac_key: str | None = None,
+        max_bytes: int | None = None,
+        anchor_path: str | None = None,
+        anchor_history_path: str | None = None,
+        fail_closed: bool | None = None,
+        signing_private_key_path: str | None = None,
+        signing_private_key_pem: str | None = None,
+        signing_key_id: str | None = None,
+        signing_trusted_public_keys: str | None = None,
+        signing_trusted_public_keys_path: str | None = None,
+        signing_revoked_key_ids: str | None = None,
+        signing_revocation_list_path: str | None = None,
+        signing_revocation_public_key: str | None = None,
+        signing_revocation_public_key_path: str | None = None,
+    ) -> None:
+        self.path: Path | None = Path(path).expanduser() if path else None
+        self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
+        if max_bytes is None:
+            max_bytes = _parse_nonnegative_int(os.getenv("AUDIT_MAX_BYTES"))
+        self.max_bytes = max(0, int(max_bytes))
+        raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
+        self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
+        raw_anchor_history = (
+            anchor_history_path
+            if anchor_history_path is not None
+            else os.getenv("AUDIT_ANCHOR_HISTORY_PATH", "")
+        )
+        self.anchor_history_path: Path | None = (
+            Path(raw_anchor_history.strip()).expanduser() if raw_anchor_history.strip() else None
+        )
+        self.anchor_history_error: str | None = None
+        self.fail_closed = (
+            bool(fail_closed)
+            if fail_closed is not None
+            else _parse_bool(os.getenv("AUDIT_FAIL_CLOSED"), False)
+        )
+        self.enabled = False
+        self.last_error: str | None = None
+        self.last_error_at: str | None = None
+        self.records_written = 0
+        self.write_failures = 0
+        self.anchor_writes = 0
+        self.anchor_failures = 0
+        self.consecutive_failures = 0
+        self._misconfigured = False
+        self._stats_lock = threading.Lock()
+        self._lock = _path_lock(self.path) if self.path is not None else threading.Lock()
+        self._crypto_lock = threading.RLock()
+        self.signing_key: Ed25519PrivateKey | None = None
+        self.public_key_raw: bytes | None = None
+        self.public_key_b64: str | None = None
+        self.signing_key_id: str | None = None
+        self.signing_error: str | None = None
+        self._loaded_signing_key: Ed25519PrivateKey | None = None
+        self._loaded_key_id: str | None = None
+        self._loaded_public_raw: bytes | None = None
+        self._loaded_public_b64: str | None = None
+        self.trusted_public_keys: dict[str, tuple[bytes, str]] = {}
+        self.trusted_key_ids: list[str] = []
+        self.trust_store_error: str | None = None
+        self.revoked_key_ids: list[str] = []
+        self.revoked_store_error: str | None = None
+        self._static_revoked_key_ids: list[str] = []
+        self._crl_revoked_key_ids: list[str] = []
+        self.revocation_list_path: Path | None = None
+        self.revocation_authority_public_key: Ed25519PublicKey | None = None
+        self.revocation_list_authority_key_id: str | None = None
+        self.revocation_list_error: str | None = None
+        self.revocation_list_version: int | None = None
+        self.revocation_list_issued_at: str | None = None
+        self.revocation_list_next_update: str | None = None
+        self._revocation_next_update_dt: datetime | None = None
+        self.revocation_list_sha256: str | None = None
+        self.revocation_list_load_count = 0
+        self._revocation_stat_sig: Any = None
+        self._revocation_error_state: Any = None
+        raw_signing_path = (
+            signing_private_key_path
+            if signing_private_key_path is not None
+            else os.getenv("AUDIT_SIGNING_PRIVATE_KEY_PATH", "")
+        )
+        raw_signing_pem = (
+            signing_private_key_pem
+            if signing_private_key_pem is not None
+            else os.getenv("AUDIT_SIGNING_PRIVATE_KEY", "")
+        )
+        raw_key_id = (
+            signing_key_id
+            if signing_key_id is not None
+            else os.getenv("AUDIT_SIGNING_KEY_ID", "")
+        )
+        self.signing_requested = bool(raw_signing_path.strip() or raw_signing_pem.strip())
+        if self.signing_requested:
+            try:
+                if raw_signing_path.strip():
+                    key_path = Path(raw_signing_path.strip()).expanduser()
+                    pem_text = key_path.read_text(encoding="utf-8")
+                else:
+                    pem_text = raw_signing_pem
+                loaded_key = _load_ed25519_private_key(pem_text)
+                raw_public = _ed25519_public_raw(loaded_key)
+                key_id = raw_key_id.strip() or (
+                    f"ed25519:{hashlib.sha256(raw_public).hexdigest()[:16]}"
+                )
+                if not _KEY_ID_RE.fullmatch(key_id):
+                    raise ValueError(
+                        "AUDIT_SIGNING_KEY_ID must match [A-Za-z0-9._:-]{1,128}"
+                    )
+                self._loaded_signing_key = loaded_key
+                self._loaded_key_id = key_id
+                self._loaded_public_raw = raw_public
+                self._loaded_public_b64 = base64.b64encode(raw_public).decode("ascii")
+                self.signing_key = loaded_key
+                self.public_key_raw = raw_public
+                self.public_key_b64 = self._loaded_public_b64
+                self.signing_key_id = key_id
+            except Exception as exc:  # 密钥缺失/格式错误必须显式降级并置为 unhealthy
+                self.signing_error = f"invalid audit signing key: {exc}"
+                self._misconfigured = True
+                self._set_last_error(self.signing_error)
+                logger.warning("audit signing unavailable: %s", exc)
+        raw_trusted = (
+            signing_trusted_public_keys
+            if signing_trusted_public_keys is not None
+            else os.getenv("AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS", "")
+        )
+        raw_trusted_path = (
+            signing_trusted_public_keys_path
+            if signing_trusted_public_keys_path is not None
+            else os.getenv("AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS_PATH", "")
+        )
+        try:
+            if raw_trusted_path.strip():
+                trusted_text = Path(raw_trusted_path.strip()).expanduser().read_text(encoding="utf-8")
+            else:
+                trusted_text = raw_trusted
+            entries = _parse_trusted_public_key_entries(trusted_text)
+            parsed_trusted: dict[str, tuple[bytes, str]] = {}
+            for index, item in enumerate(entries, start=1):
+                if isinstance(item, str):
+                    public_text = item
+                    provided_key_id = ""
+                elif isinstance(item, dict):
+                    public_text = item.get("public_key")
+                    if not isinstance(public_text, str) or not public_text.strip():
+                        raise ValueError(f"trusted public key #{index} requires public_key")
+                    raw_provided = item.get("key_id", "")
+                    if raw_provided is None:
+                        raw_provided = ""
+                    if not isinstance(raw_provided, str):
+                        raise ValueError(f"trusted public key #{index} key_id must be a string")
+                    provided_key_id = raw_provided
+                else:
+                    raise ValueError(f"trusted public key #{index} must be a string or object")
+                loaded_public = _load_ed25519_public_key(public_text)
+                raw_public, public_b64 = _ed25519_public_b64(loaded_public)
+                if self.public_key_raw is not None and raw_public == self.public_key_raw:
+                    continue  # 与当前签名密钥相同，无需重复信任
+                trusted_id = provided_key_id.strip() or (
+                    f"ed25519:{hashlib.sha256(raw_public).hexdigest()[:16]}"
+                )
+                if not _KEY_ID_RE.fullmatch(trusted_id):
+                    raise ValueError(
+                        "AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS key_id must match [A-Za-z0-9._:-]{1,128}"
+                    )
+                if self.signing_key_id is not None and trusted_id == self.signing_key_id:
+                    raise ValueError(f"trusted public key conflicts with current signing key_id: {trusted_id}")
+                existing = parsed_trusted.get(trusted_id)
+                if existing is not None and existing[0] != raw_public:
+                    raise ValueError(f"duplicate trusted key_id with different public key: {trusted_id}")
+                parsed_trusted[trusted_id] = (raw_public, public_b64)
+            self.trusted_public_keys = parsed_trusted
+            self.trusted_key_ids = sorted(parsed_trusted)
+        except Exception as exc:
+            self.trust_store_error = f"invalid audit trusted public keys: {exc}"
+            self._misconfigured = True
+            self._set_last_error(self.trust_store_error)
+            logger.warning("audit trusted public keys unavailable: %s", exc)
+        raw_revoked = (
+            signing_revoked_key_ids
+            if signing_revoked_key_ids is not None
+            else os.getenv("AUDIT_SIGNING_REVOKED_KEY_IDS", "")
+        )
+        try:
+            parsed_revoked = _parse_revoked_key_ids(raw_revoked)
+            self._static_revoked_key_ids = parsed_revoked
+            self.revoked_key_ids = sorted(parsed_revoked)
+            revoked_current = (
+                self._loaded_key_id is not None and self._loaded_key_id in parsed_revoked
+            )
+            if revoked_current:
+                revoked_id = self._loaded_key_id
+                # 当前签名密钥被吊销：停止签名并失败关闭（不静默改用未签名导出）
+                self.signing_key = None
+                self.public_key_raw = None
+                self.public_key_b64 = None
+                self.signing_key_id = None
+                self.signing_error = f"audit signing key revoked: {revoked_id}"
+                self.revoked_store_error = (
+                    f"invalid audit revoked key ids: current signing key_id is revoked: {revoked_id}"
+                )
+                self._misconfigured = True
+                self._set_last_error(self.revoked_store_error)
+                logger.warning("audit signing key revoked: %s", revoked_id)
+        except Exception as exc:
+            self.revoked_store_error = f"invalid audit revoked key ids: {exc}"
+            self._misconfigured = True
+            self._set_last_error(self.revoked_store_error)
+            logger.warning("audit revoked key ids unavailable: %s", exc)
+        raw_revocation_list_path = (
+            signing_revocation_list_path
+            if signing_revocation_list_path is not None
+            else os.getenv("AUDIT_SIGNING_REVOCATION_LIST_PATH", "")
+        )
+        raw_revocation_public = (
+            signing_revocation_public_key
+            if signing_revocation_public_key is not None
+            else os.getenv("AUDIT_SIGNING_REVOCATION_PUBLIC_KEY", "")
+        )
+        raw_revocation_public_path = (
+            signing_revocation_public_key_path
+            if signing_revocation_public_key_path is not None
+            else os.getenv("AUDIT_SIGNING_REVOCATION_PUBLIC_KEY_PATH", "")
+        )
+        if raw_revocation_list_path.strip():
+            self.revocation_list_path = Path(raw_revocation_list_path.strip()).expanduser()
+            try:
+                if raw_revocation_public_path.strip():
+                    revocation_public_text = Path(
+                        raw_revocation_public_path.strip()
+                    ).expanduser().read_text(encoding="utf-8")
+                else:
+                    revocation_public_text = raw_revocation_public
+                if not revocation_public_text.strip():
+                    raise ValueError(
+                        "AUDIT_SIGNING_REVOCATION_PUBLIC_KEY or _PATH is required "
+                        "when AUDIT_SIGNING_REVOCATION_LIST_PATH is configured"
+                    )
+                authority_key = _load_ed25519_public_key(revocation_public_text)
+                raw_authority, _ = _ed25519_public_b64(authority_key)
+                self.revocation_authority_public_key = authority_key
+                self.revocation_list_authority_key_id = (
+                    f"ed25519:{hashlib.sha256(raw_authority).hexdigest()[:16]}"
+                )
+            except Exception as exc:
+                self.revocation_list_error = f"invalid audit revocation list: {exc}"
+                self._revocation_error_state = ("config",)
+                self._set_last_error(self.revocation_list_error)
+                logger.warning("audit revocation list unavailable: %s", exc)
+            if self.revocation_authority_public_key is not None:
+                with self._crypto_lock:
+                    self._refresh_revocation_list_locked(force=True)
+        self._lock_path = (
+            self.path.with_name(self.path.name + ".lock") if self.path is not None else None
+        )
+        if self.path is None and self.fail_closed:
+            self._misconfigured = True
+            self._set_last_error("AUDIT_FAIL_CLOSED requires AUDIT_LOG_PATH")
+            logger.warning("audit fail-closed ineffective: %s", self.last_error)
+        if self.path is not None and self.anchor_path is not None:
+            try:
+                if self.anchor_path.resolve() == self.path.resolve():
+                    self._misconfigured = True
+                    self._set_last_error("AUDIT_ANCHOR_PATH must differ from AUDIT_LOG_PATH")
+                    logger.warning("audit anchor disabled: %s", self.last_error)
+                    self.anchor_path = None
+            except OSError:
+                pass
+        if self.anchor_history_path is not None:
+            if self.anchor_path is None:
+                self.anchor_history_error = "AUDIT_ANCHOR_HISTORY_PATH requires AUDIT_ANCHOR_PATH"
+                self._misconfigured = True
+                self._set_last_error(self.anchor_history_error)
+                logger.warning("audit anchor history disabled: %s", self.last_error)
+            else:
+                try:
+                    resolved_history = self.anchor_history_path.resolve()
+                    conflicts = resolved_history == self.anchor_path.resolve()
+                    if self.path is not None and resolved_history == self.path.resolve():
+                        conflicts = True
+                    if conflicts:
+                        self.anchor_history_error = (
+                            "AUDIT_ANCHOR_HISTORY_PATH must differ from "
+                            "AUDIT_LOG_PATH and AUDIT_ANCHOR_PATH"
+                        )
+                        self._misconfigured = True
+                        self._set_last_error(self.anchor_history_error)
+                        logger.warning("audit anchor history disabled: %s", self.last_error)
+                except OSError:
+                    pass
+        if self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.enabled = True
+            except OSError as exc:
+                self._misconfigured = True
+                self._set_last_error(str(exc))
+                logger.warning("audit log disabled: %s", exc)
+
+    def _set_last_error(self, message: str) -> None:
+        with self._stats_lock:
+            self.last_error = message
+            self.last_error_at = utc_now()
+
+    def _note_failure(self, message: str, *, kind: str = "write") -> int:
+        with self._stats_lock:
+            if kind == "anchor":
+                self.anchor_failures += 1
+            else:
+                self.write_failures += 1
+            self.consecutive_failures += 1
+            self.last_error = message
+            self.last_error_at = utc_now()
+            return self.consecutive_failures
+
+    def _set_revocation_error(self, message: str, state_key: Any) -> None:
+        changed = self.revocation_list_error != message or self._revocation_error_state != state_key
+        self.revocation_list_error = message
+        self._revocation_error_state = state_key
+        if changed:
+            self._set_last_error(message)
+            logger.warning("audit revocation list unavailable: %s", message)
+
+    def _update_effective_revoked(self) -> None:
+        self.revoked_key_ids = sorted(
+            set(self._static_revoked_key_ids) | set(self._crl_revoked_key_ids)
+        )
+
+    def _apply_loaded_signing_state(self) -> None:
+        """按当前静态吊销与 CRL 的并集重新计算可用签名密钥；保留已加载私钥供热恢复。"""
+        if self._loaded_key_id is None:
+            return
+        revoked = (
+            self._loaded_key_id in self._static_revoked_key_ids
+            or self._loaded_key_id in self._crl_revoked_key_ids
+        )
+        if revoked:
+            self.signing_key = None
+            self.public_key_raw = None
+            self.public_key_b64 = None
+            self.signing_key_id = None
+            self.signing_error = f"audit signing key revoked: {self._loaded_key_id}"
+        else:
+            self.signing_key = self._loaded_signing_key
+            self.public_key_raw = self._loaded_public_raw
+            self.public_key_b64 = self._loaded_public_b64
+            self.signing_key_id = self._loaded_key_id
+            self.signing_error = None
+
+    def _check_revocation_expiry_locked(self) -> None:
+        if self._revocation_next_update_dt is None:
+            return
+        now = datetime.now(timezone.utc)
+        if now > self._revocation_next_update_dt:
+            self._set_revocation_error(
+                "invalid audit revocation list: revocation list expired at "
+                f"{self.revocation_list_next_update}",
+                ("expired", self.revocation_list_next_update),
+            )
+            return
+        if self.revocation_list_error and self.revocation_list_error.startswith(
+            "invalid audit revocation list: revocation list expired"
+        ):
+            self.revocation_list_error = None
+            self._revocation_error_state = None
+            if self._loaded_key_id is not None and self._loaded_key_id in self._crl_revoked_key_ids:
+                self._set_revocation_error(
+                    "invalid audit revocation list: current signing key_id is revoked: "
+                    f"{self._loaded_key_id}",
+                    ("current", self.revocation_list_version, self._loaded_key_id),
+                )
+
+    def _refresh_revocation_list_locked(self, force: bool = False) -> None:
+        if self.revocation_list_path is None or self.revocation_authority_public_key is None:
+            return
+        path = self.revocation_list_path
+        try:
+            stat = path.stat()
+            signature: Any = (
+                stat.st_mtime_ns,
+                stat.st_size,
+                stat.st_ctime_ns,
+                getattr(stat, "st_ino", 0),
+            )
+        except OSError as exc:
+            missing_sig: Any = ("missing", str(exc))
+            if force or missing_sig != self._revocation_stat_sig:
+                self._revocation_stat_sig = missing_sig
+                self._set_revocation_error(f"invalid audit revocation list: {exc}", missing_sig)
+            return
+        if not force and signature == self._revocation_stat_sig:
+            self._check_revocation_expiry_locked()
+            return
+        try:
+            raw_bytes = path.read_bytes()
+            parsed = _parse_signed_revocation_list(
+                raw_bytes.decode("utf-8"), self.revocation_authority_public_key
+            )
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            current_version = self.revocation_list_version
+            if current_version is not None:
+                if parsed["version"] < current_version:
+                    raise ValueError(
+                        f"revocation list version rollback: {parsed['version']} < {current_version}"
+                    )
+                if parsed["version"] == current_version:
+                    if digest != self.revocation_list_sha256:
+                        raise ValueError(
+                            f"revocation list version conflict: crl_version {parsed['version']} "
+                            "already loaded with different content"
+                        )
+                    self._revocation_stat_sig = signature
+                    self._check_revocation_expiry_locked()
+                    return
+            self._revocation_stat_sig = signature
+            self.revocation_list_version = parsed["version"]
+            self.revocation_list_issued_at = parsed["issued_at"]
+            self.revocation_list_next_update = parsed["next_update"]
+            self._revocation_next_update_dt = parsed["next_update_dt"]
+            self._crl_revoked_key_ids = parsed["revoked_key_ids"]
+            self.revocation_list_sha256 = digest
+            self.revocation_list_load_count += 1
+            self._update_effective_revoked()
+            self._apply_loaded_signing_state()
+            self.revocation_list_error = None
+            self._revocation_error_state = None
+            if self._loaded_key_id is not None and self._loaded_key_id in self._crl_revoked_key_ids:
+                self._set_revocation_error(
+                    "invalid audit revocation list: current signing key_id is revoked: "
+                    f"{self._loaded_key_id}",
+                    ("current", self.revocation_list_version, self._loaded_key_id),
+                )
+            self._check_revocation_expiry_locked()
+            logger.info(
+                "audit revocation list loaded: version=%s revoked=%d loads=%d",
+                self.revocation_list_version,
+                len(self._crl_revoked_key_ids),
+                self.revocation_list_load_count,
+            )
+        except Exception as exc:
+            self._revocation_stat_sig = signature
+            self._set_revocation_error(f"invalid audit revocation list: {exc}", signature)
+
+    def refresh_revocation_list(self) -> None:
+        """检测签名吊销列表文件变更并热重载；未配置时为空操作。"""
+        with self._crypto_lock:
+            self._refresh_revocation_list_locked()
+
+    @property
+    def algorithm(self) -> str:
+        return "hmac-sha256" if self.hmac_key else "sha256"
+
+    @property
+    def signature_algorithm(self) -> str:
+        if self.signing_requested or self.signing_key is not None:
+            return "ed25519"
+        if self.hmac_key:
+            return "hmac-sha256"
+        return "none"
+
+    def _is_healthy(self, consecutive_failures: int) -> bool:
+        if self._misconfigured or self.revocation_list_error:
+            return False
+        if self.path is None:
+            return True
+        if not self.enabled:
+            return False
+        return consecutive_failures == 0
+
+    def status(self) -> dict[str, Any]:
+        """返回进程内审计运行时状态（不含路径与密钥，不扫描审计日志）。"""
+        self.refresh_revocation_list()
+        with self._stats_lock:
+            consecutive_failures = self.consecutive_failures
+            records_written = self.records_written
+            write_failures = self.write_failures
+            anchor_writes = self.anchor_writes
+            anchor_failures = self.anchor_failures
+            last_error = self.last_error
+            last_error_at = self.last_error_at
+        return {
+            "enabled": self.enabled,
+            "configured": self.path is not None,
+            "healthy": self._is_healthy(consecutive_failures),
+            "fail_closed": self.fail_closed,
+            "algorithm": self.algorithm,
+            "signature_algorithm": self.signature_algorithm,
+            "signing_configured": self.signing_key is not None,
+            "signing_key_id": self.signing_key_id,
+            "trusted_public_key_count": len(self.trusted_public_keys),
+            "trusted_key_ids": list(self.trusted_key_ids),
+            "revoked_key_count": len(self.revoked_key_ids),
+            "revoked_key_ids": list(self.revoked_key_ids),
+            "revocation_list_configured": self.revocation_list_path is not None,
+            "revocation_list_version": self.revocation_list_version,
+            "revocation_list_issued_at": self.revocation_list_issued_at,
+            "revocation_list_next_update": self.revocation_list_next_update,
+            "revocation_list_sha256": self.revocation_list_sha256,
+            "revocation_list_authority_key_id": self.revocation_list_authority_key_id,
+            "revocation_list_load_count": self.revocation_list_load_count,
+            "revocation_list_error": self.revocation_list_error,
+            "hmac_configured": bool(self.hmac_key),
+            "anchor_configured": self.anchor_path is not None,
+            "anchor_history_configured": self.anchor_history_path is not None,
+            "max_bytes": self.max_bytes,
+            "records_written": records_written,
+            "write_failures": write_failures,
+            "anchor_writes": anchor_writes,
+            "anchor_failures": anchor_failures,
+            "consecutive_failures": consecutive_failures,
+            "last_error": last_error,
+            "last_error_at": last_error_at,
+        }
+
+    def health(self) -> dict[str, Any]:
+        """供 /healthz 使用的精简状态，不暴露错误详情与配置路径。"""
+        current = self.status()
+        return {
+            "enabled": current["enabled"],
+            "configured": current["configured"],
+            "healthy": current["healthy"],
+            "fail_closed": current["fail_closed"],
+        }
+
+    def _segment_paths(self) -> list[Path]:
+        """返回按轮转序号升序归档段（audit.jsonl.00000001 为最旧段）。"""
+        if self.path is None:
+            return []
+        pattern = re.compile(re.escape(f"{self.path.name}.") + r"(\d{8})")
+        items: list[tuple[int, Path]] = []
+        try:
+            for candidate in self.path.parent.iterdir():
+                if not candidate.is_file():
+                    continue
+                match = pattern.fullmatch(candidate.name)
+                if match:
+                    items.append((int(match.group(1)), candidate))
+        except OSError:
+            return []
+        items.sort(key=lambda pair: pair[0])
+        return [candidate for _, candidate in items]
+
+    def _next_segment_path(self) -> Path:
+        assert self.path is not None
+        segments = self._segment_paths()
+        next_index = 1
+        if segments:
+            suffix = segments[-1].name.rsplit(".", 1)[-1]
+            next_index = int(suffix) + 1 if suffix.isdigit() else len(segments) + 1
+        return self.path.with_name(f"{self.path.name}.{next_index:08d}")
+
+    def _last_chain_entry(self) -> dict[str, Any] | None:
+        """读取当前文件末尾的链状态；当前文件为空/缺失时回退到最新归档段。"""
+        if self.path is None:
+            return None
+        last_line = _read_last_nonempty_line(self.path)
+        if not last_line:
+            segments = self._segment_paths()
+            if segments:
+                last_line = _read_last_nonempty_line(segments[-1])
+        if not last_line:
+            return None
+        try:
+            entry = json.loads(last_line)
+        except json.JSONDecodeError:
+            return None
+        if (
+            isinstance(entry, dict)
+            and _is_seq(entry.get("seq"))
+            and _is_hex64(entry.get("prev_hash"))
+            and _is_hex64(entry.get("entry_hash"))
+        ):
+            return entry
+        return None
+
+    def _append_anchor_history(self, anchor: dict[str, Any]) -> tuple[bool, str | None]:
+        """将本次锚点快照追加到历史链；失败返回错误文本，由调用方按锚点失败处理。"""
+        if self.anchor_history_path is None:
+            return True, None
+        if self.anchor_history_error:
+            return False, self.anchor_history_error
+        try:
+            history_seq = 1
+            prev_hash = GENESIS_HASH
+            last_line = _read_last_nonempty_line(self.anchor_history_path)
+            if last_line is not None:
+                last = json.loads(last_line)
+                if not isinstance(last, dict):
+                    raise ValueError("last history entry is not a JSON object")
+                last_seq = last.get("history_seq")
+                last_hash = last.get("entry_hash")
+                if not _is_seq(last_seq) or not _is_hex64(last_hash):
+                    raise ValueError("last history entry is malformed")
+                history_seq = int(last_seq) + 1
+                prev_hash = str(last_hash)
+            entry: dict[str, Any] = {
+                "version": 1,
+                "history_seq": history_seq,
+                "prev_hash": prev_hash,
+                "recorded_at": utc_now(),
+                "anchor": anchor,
+            }
+            entry["entry_hash"] = _compute_entry_hash(entry, self.hmac_key)
+            self.anchor_history_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.anchor_history_path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return True, None
+        except Exception as exc:
+            return False, str(exc)
+
+    def _write_anchor(self, seq: int, head_hash: str) -> bool:
+        """原子写入最新链头锚点；失败计入运行时计数并返回 False，不回滚已写入的审计记录。"""
+        if self.anchor_path is None:
+            return True
+        anchor: dict[str, Any] = {
+            "version": 1,
+            "seq": seq,
+            "head_hash": head_hash,
+            "algorithm": self.algorithm,
+            "updated_at": utc_now(),
+        }
+        if self.signing_key is not None:
+            anchor["signature_algorithm"] = "ed25519"
+            anchor["key_id"] = self.signing_key_id
+            anchor["public_key"] = self.public_key_b64
+            anchor["signature"] = _compute_ed25519_signature(anchor, self.signing_key)
+        elif self.signing_requested:
+            self._note_failure(self.signing_error or "audit signing key unavailable", kind="anchor")
+            return False
+        elif self.hmac_key:
+            anchor["signature"] = _compute_anchor_signature(anchor, self.hmac_key)
+        tmp_path = self.anchor_path.with_name(
+            f".{self.anchor_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            self.anchor_path.parent.mkdir(parents=True, exist_ok=True)
+            with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(anchor, ensure_ascii=False, separators=(",", ":")) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.anchor_path)
+        except OSError as exc:
+            self._note_failure(str(exc), kind="anchor")
+            logger.warning("audit anchor write failed: %s", exc)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        if self.anchor_history_path is not None:
+            history_ok, history_error = self._append_anchor_history(anchor)
+            if not history_ok:
+                message = f"anchor history write failed: {history_error}"
+                self._note_failure(message, kind="anchor")
+                logger.warning("%s", message)
+                return False
+        with self._stats_lock:
+            self.anchor_writes += 1
+        return True
+
+    def record(self, entry: dict[str, Any]) -> bool:
+        """刷新吊销列表后写入一条审计记录；配置、吊销或写入失败返回 False。"""
+        with self._crypto_lock:
+            self._refresh_revocation_list_locked()
+            return self._record_locked(entry)
+
+    def _record_locked(self, entry: dict[str, Any]) -> bool:
+        if self.path is None:
+            if self.fail_closed:
+                self._note_failure(
+                    self.last_error or "AUDIT_FAIL_CLOSED requires AUDIT_LOG_PATH",
+                    kind="write",
+                )
+                return False
+            return True
+        if self.signing_requested and self.signing_key is None:
+            self._note_failure(self.signing_error or "audit signing key unavailable", kind="write")
+            return False
+        if self.trust_store_error:
+            self._note_failure(self.trust_store_error, kind="write")
+            return False
+        if self.revoked_store_error:
+            self._note_failure(self.revoked_store_error, kind="write")
+            return False
+        if self.revocation_list_error:
+            self._note_failure(self.revocation_list_error, kind="write")
+            return False
+        if self.anchor_history_error:
+            self._note_failure(self.anchor_history_error, kind="write")
+            return False
+        if not self.enabled or self._lock_path is None:
+            message = self.last_error or "audit log not initialized"
+            self._note_failure(message, kind="write")
+            return False
+        try:
+            payload = dict(entry)
+            with self._lock:
+                with _interprocess_lock(self._lock_path):
+                    next_seq = 1
+                    prev_hash = GENESIS_HASH
+                    last_entry = self._last_chain_entry()
+                    if last_entry is not None:
+                        next_seq = int(last_entry["seq"]) + 1
+                        prev_hash = str(last_entry["entry_hash"])
+
+                    payload["seq"] = next_seq
+                    payload["prev_hash"] = prev_hash
+                    payload["entry_hash"] = _compute_entry_hash(payload, self.hmac_key)
+                    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    if self.max_bytes > 0 and self.path.exists():
+                        try:
+                            current_size = self.path.stat().st_size
+                        except OSError:
+                            current_size = 0
+                        line_bytes = len((line + "\n").encode("utf-8"))
+                        if current_size > 0 and current_size + line_bytes > self.max_bytes:
+                            self.path.replace(self._next_segment_path())
+                    with self.path.open("a", encoding="utf-8", newline="\n") as handle:
+                        handle.write(line + "\n")
+                    anchor_ok = self._write_anchor(next_seq, str(payload["entry_hash"]))
+        except Exception as exc:  # 审计异常必须转为可观测失败，不能悄无声息丢记录
+            self._note_failure(str(exc), kind="write")
+            logger.warning("audit write failed: %s", exc)
+            return False
+        with self._stats_lock:
+            self.records_written += 1
+            if anchor_ok:
+                self.consecutive_failures = 0
+        return anchor_ok
+
+    def _evaluate_anchor(
+        self,
+        result: dict[str, Any],
+        *,
+        exists: bool,
+        raw: str | None,
+        read_error: str | None,
+    ) -> dict[str, Any]:
+        self.refresh_revocation_list()
+        info: dict[str, Any] = {
+            "configured": self.anchor_path is not None,
+            "exists": exists,
+            "valid": True,
+            "seq": None,
+            "head_hash": None,
+            "algorithm": None,
+            "updated_at": None,
+            "reason": "disabled" if self.anchor_path is None else None,
+        }
+        if self.anchor_path is None:
+            info["valid"] = None
+            return info
+        if self.revocation_list_error:
+            crl_current_revoked = bool(
+                self._loaded_key_id is not None
+                and self.revocation_list_error.endswith(
+                    f"current signing key_id is revoked: {self._loaded_key_id}"
+                )
+            )
+            if not crl_current_revoked:
+                info["valid"] = False
+                info["reason"] = "revocation list invalid"
+                return info
+        if read_error:
+            info["valid"] = False
+            info["reason"] = "anchor read failed"
+            return info
+        if not exists:
+            if result["chained_entries"] == 0:
+                info["reason"] = "empty"
+            else:
+                info["valid"] = False
+                info["reason"] = "anchor missing"
+            return info
+        try:
+            anchor = json.loads(raw or "")
+        except json.JSONDecodeError:
+            info["valid"] = False
+            info["reason"] = "anchor invalid JSON"
+            return info
+        if not isinstance(anchor, dict):
+            info["valid"] = False
+            info["reason"] = "anchor malformed"
+            return info
+
+        seq = anchor.get("seq")
+        head_hash = anchor.get("head_hash")
+        algorithm = anchor.get("algorithm")
+        info["seq"] = seq if _is_seq(seq) else None
+        info["head_hash"] = head_hash if _is_hex64(head_hash) else None
+        info["algorithm"] = algorithm if isinstance(algorithm, str) else None
+        info["updated_at"] = anchor.get("updated_at") if isinstance(anchor.get("updated_at"), str) else None
+        anchor_sig_alg = anchor.get("signature_algorithm")
+        anchor_key_id = anchor.get("key_id")
+        anchor_public_key = anchor.get("public_key")
+        if self.signing_key is not None or self.trusted_public_keys or anchor_sig_alg is not None:
+            info["signature_algorithm"] = anchor_sig_alg if isinstance(anchor_sig_alg, str) else None
+            info["key_id"] = anchor_key_id if isinstance(anchor_key_id, str) else None
+            info["public_key"] = anchor_public_key if isinstance(anchor_public_key, str) else None
+        if not _is_seq(seq) or not _is_hex64(head_hash):
+            info["valid"] = False
+            info["reason"] = "anchor malformed"
+            return info
+        if algorithm != self.algorithm:
+            info["valid"] = False
+            info["reason"] = "anchor algorithm mismatch"
+            return info
+        if anchor_sig_alg == "ed25519":
+            if isinstance(anchor_key_id, str) and anchor_key_id in self.revoked_key_ids:
+                info["valid"] = False
+                info["reason"] = "anchor signing key revoked"
+                return info
+            verify_key: Ed25519PublicKey | None = None
+            expected_public_b64: str | None = None
+            if self.signing_key is not None and anchor_key_id == self.signing_key_id:
+                verify_key = self.signing_key.public_key()
+                expected_public_b64 = self.public_key_b64
+            elif isinstance(anchor_key_id, str) and anchor_key_id in self.trusted_public_keys:
+                trusted_raw, trusted_b64 = self.trusted_public_keys[anchor_key_id]
+                verify_key = Ed25519PublicKey.from_public_bytes(trusted_raw)
+                expected_public_b64 = trusted_b64
+            else:
+                info["valid"] = False
+                info["reason"] = (
+                    "anchor signing key mismatch"
+                    if self.signing_key is not None
+                    else "anchor signing key unavailable"
+                )
+                return info
+            if (
+                isinstance(anchor_public_key, str)
+                and expected_public_b64 is not None
+                and anchor_public_key != expected_public_b64
+            ):
+                info["valid"] = False
+                info["reason"] = "anchor public key mismatch"
+                return info
+            if not _verify_ed25519_signature(anchor, anchor.get("signature"), verify_key):
+                info["valid"] = False
+                info["reason"] = "anchor signature invalid"
+                return info
+        elif self.signing_key is not None:
+            info["valid"] = False
+            info["reason"] = "anchor signature algorithm mismatch"
+            return info
+        elif anchor_sig_alg is not None:
+            info["valid"] = False
+            info["reason"] = "anchor signing key unavailable"
+            return info
+        elif self.hmac_key:
+            signature = anchor.get("signature")
+            if not _is_hex64(signature):
+                info["valid"] = False
+                info["reason"] = "anchor signature missing"
+                return info
+            expected_signature = _compute_anchor_signature(anchor, self.hmac_key)
+            if not hmac.compare_digest(expected_signature, str(signature)):
+                info["valid"] = False
+                info["reason"] = "anchor signature invalid"
+                return info
+
+        last_seq = result["last_seq"]
+        audit_head = result["head_hash"]
+        if last_seq is None or seq > last_seq:
+            info["valid"] = False
+            info["reason"] = "anchor ahead of audit head"
+        elif seq < last_seq:
+            info["valid"] = False
+            info["reason"] = "anchor behind audit head"
+        elif head_hash != audit_head:
+            info["valid"] = False
+            info["reason"] = "anchor head mismatch"
+        else:
+            info["reason"] = "ok"
+        return info
+
+    def _evaluate_anchor_history(
+        self,
+        result: dict[str, Any],
+        *,
+        anchor_exists: bool,
+        anchor_raw: str | None,
+        anchor_read_error: str | None,
+        exists: bool,
+        raw: str | None,
+        read_error: str | None,
+    ) -> dict[str, Any]:
+        """校验锚点历史链，并检测当前锚点/审计链是否被回滚到旧快照。"""
+        info: dict[str, Any] = {
+            "configured": self.anchor_history_path is not None,
+            "exists": exists if self.anchor_history_path is not None else False,
+            "valid": None,
+            "entries": 0,
+            "first_seq": None,
+            "last_seq": None,
+            "head_hash": None,
+            "reason": "disabled",
+        }
+        if self.anchor_history_path is None:
+            return info
+        info["valid"] = False
+        if self.anchor_history_error:
+            info["reason"] = "anchor history configuration invalid"
+            return info
+        if read_error:
+            info["reason"] = "anchor history read failed"
+            return info
+        if not exists:
+            if result["chained_entries"] == 0 and not anchor_exists:
+                info["valid"] = True
+                info["reason"] = "empty"
+            else:
+                info["reason"] = "anchor history missing"
+            return info
+        lines = [
+            (line_no, line.strip())
+            for line_no, line in enumerate((raw or "").splitlines(), start=1)
+            if line.strip()
+        ]
+        if not lines:
+            if result["chained_entries"] == 0 and not anchor_exists:
+                info["valid"] = True
+                info["reason"] = "empty"
+            else:
+                info["reason"] = "anchor history empty"
+            return info
+
+        expected_history_seq = 1
+        expected_prev_hash = GENESIS_HASH
+        previous_anchor_seq: int | None = None
+        last_anchor: dict[str, Any] | None = None
+        for line_no, line in lines:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                info["reason"] = f"anchor history invalid JSON at line {line_no}"
+                return info
+            if not isinstance(entry, dict):
+                info["reason"] = f"anchor history malformed at line {line_no}"
+                return info
+            if entry.get("version") != 1:
+                info["reason"] = f"anchor history unsupported version at line {line_no}"
+                return info
+            history_seq = entry.get("history_seq")
+            prev_hash = entry.get("prev_hash")
+            entry_hash = entry.get("entry_hash")
+            anchor_obj = entry.get("anchor")
+            if not _is_seq(history_seq):
+                info["reason"] = f"anchor history invalid history_seq at line {line_no}"
+                return info
+            if not _is_hex64(prev_hash):
+                info["reason"] = f"anchor history invalid prev_hash at line {line_no}"
+                return info
+            if not _is_hex64(entry_hash):
+                info["reason"] = f"anchor history invalid entry_hash at line {line_no}"
+                return info
+            if not isinstance(anchor_obj, dict):
+                info["reason"] = f"anchor history malformed anchor at line {line_no}"
+                return info
+            if history_seq != expected_history_seq:
+                info["reason"] = (
+                    f"anchor history seq mismatch at line {line_no}: "
+                    f"expected {expected_history_seq}, got {history_seq}"
+                )
+                return info
+            if prev_hash != expected_prev_hash:
+                info["reason"] = f"anchor history prev_hash mismatch at line {line_no}"
+                return info
+            expected_hash = _compute_entry_hash(entry, self.hmac_key)
+            if not hmac.compare_digest(expected_hash, str(entry_hash)):
+                info["reason"] = f"anchor history entry_hash mismatch at line {line_no}"
+                return info
+            anchor_seq = anchor_obj.get("seq")
+            anchor_head = anchor_obj.get("head_hash")
+            anchor_algorithm = anchor_obj.get("algorithm")
+            if (
+                not _is_seq(anchor_seq)
+                or not _is_hex64(anchor_head)
+                or not isinstance(anchor_algorithm, str)
+            ):
+                info["reason"] = f"anchor history malformed anchor at line {line_no}"
+                return info
+            if anchor_algorithm != self.algorithm:
+                info["reason"] = f"anchor history algorithm mismatch at line {line_no}"
+                return info
+            if previous_anchor_seq is not None and anchor_seq != previous_anchor_seq + 1:
+                info["reason"] = (
+                    f"anchor history anchor seq gap at line {line_no}: "
+                    f"expected {previous_anchor_seq + 1}, got {anchor_seq}"
+                )
+                return info
+            previous_anchor_seq = int(anchor_seq)
+            last_anchor = anchor_obj
+            info["entries"] += 1
+            if info["first_seq"] is None:
+                info["first_seq"] = int(anchor_seq)
+            info["last_seq"] = int(anchor_seq)
+            info["head_hash"] = str(anchor_head)
+            expected_history_seq += 1
+            expected_prev_hash = str(entry_hash)
+
+        if anchor_read_error:
+            info["reason"] = "anchor history cannot compare: anchor read failed"
+            return info
+        if not anchor_exists:
+            info["reason"] = "anchor missing"
+            return info
+        try:
+            current_anchor = json.loads(anchor_raw or "")
+        except json.JSONDecodeError:
+            info["reason"] = "anchor invalid JSON"
+            return info
+        if not isinstance(current_anchor, dict):
+            info["reason"] = "anchor malformed"
+            return info
+        current_seq = current_anchor.get("seq")
+        current_head = current_anchor.get("head_hash")
+        if not _is_seq(current_seq) or not _is_hex64(current_head):
+            info["reason"] = "anchor malformed"
+            return info
+        if info["last_seq"] > int(current_seq):
+            info["reason"] = "anchor rollback detected"
+            return info
+        if info["last_seq"] < int(current_seq):
+            info["reason"] = "anchor history behind anchor"
+            return info
+        if info["head_hash"] != current_head:
+            info["reason"] = "anchor history head mismatch"
+            return info
+        if last_anchor != current_anchor:
+            info["reason"] = "anchor history tail mismatch"
+            return info
+        audit_last_seq = result["last_seq"]
+        if audit_last_seq is None or info["last_seq"] > audit_last_seq:
+            info["reason"] = "anchor history ahead of audit head"
+            return info
+        info["valid"] = True
+        info["reason"] = "ok"
+        return info
+
+    def _verify_impl(
+        self,
+        collect_entries: bool = False,
+        collect_anchor_evidence: bool = False,
+        entry_callback: Any | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any] | None]:
+        """校验全部归档段与当前文件；collect_entries 为真时同时收集解析后的全部条目。
+
+        collect_anchor_evidence 为真时同时在读锁内收集锚点与锚点历史原始证据，供离线证据包重放校验。
+        entry_callback 非空时按读取顺序把每个解析出的 JSON 对象条目交给回调（用于内存有界的流式导出）。
+        """
+        result: dict[str, Any] = {
+            "enabled": self.enabled,
+            "valid": True,
+            "algorithm": self.algorithm,
+            "checked_at": utc_now(),
+            "checked_lines": 0,
+            "chained_entries": 0,
+            "legacy_entries": 0,
+            "invalid_entries": 0,
+            "first_seq": None,
+            "last_seq": None,
+            "head_hash": None,
+            "max_bytes": self.max_bytes,
+            "segment_count": 0,
+            "segments": [],
+            "anchor": {
+                "configured": self.anchor_path is not None,
+                "exists": False,
+                "valid": None if self.anchor_path is None else True,
+                "seq": None,
+                "head_hash": None,
+                "algorithm": None,
+                "updated_at": None,
+                "reason": "disabled" if self.anchor_path is None else "not checked",
+            },
+            "anchor_history": {
+                "configured": self.anchor_history_path is not None,
+                "exists": False,
+                "valid": None if self.anchor_history_path is None else True,
+                "entries": 0,
+                "first_seq": None,
+                "last_seq": None,
+                "head_hash": None,
+                "reason": "disabled" if self.anchor_history_path is None else "not checked",
+            },
+            "errors": [],
+        }
+        if not self.enabled or self.path is None or self._lock_path is None:
+            return result, [], self._build_anchor_evidence(
+                anchor_exists=False,
+                anchor_raw=None,
+                anchor_read_error=None,
+                anchor_history_exists=False,
+                anchor_history_raw=None,
+                anchor_history_read_error=None,
+            ) if collect_anchor_evidence else None
+
+        errors: list[dict[str, Any]] = []
+        entries: list[dict[str, Any]] = []
+        invalid_entries = 0
+        expected_seq: int | None = None
+        expected_prev_hash: str | None = None
+        anchor_exists = False
+        anchor_raw: str | None = None
+        anchor_read_error: str | None = None
+        anchor_history_exists = False
+        anchor_history_raw: str | None = None
+        anchor_history_read_error: str | None = None
+
+        def add_error(segment: str, line_no: int, reason: str) -> None:
+            nonlocal invalid_entries
+            invalid_entries += 1
+            if len(errors) < MAX_VERIFY_ERRORS:
+                errors.append({"segment": segment, "line": line_no, "reason": reason})
+
+        try:
+            with self._lock:
+                with _interprocess_lock(self._lock_path):
+                    file_paths = [p for p in (*self._segment_paths(), self.path) if p.exists()]
+                    result["segment_count"] = len(file_paths)
+                    for path in file_paths:
+                        segment_name = path.name
+                        segment_stats = {
+                            "name": segment_name,
+                            "lines": 0,
+                            "chained_entries": 0,
+                            "legacy_entries": 0,
+                            "invalid_entries": 0,
+                        }
+                        if collect_entries:
+                            segment_stats["size"] = 0
+                            segment_stats["sha256"] = None
+                        invalid_before = invalid_entries
+                        hasher = hashlib.sha256() if collect_entries else None
+                        segment_size = 0
+                        with path.open("rb") as handle:
+                            for line_no, raw_bytes in enumerate(handle, start=1):
+                                if hasher is not None:
+                                    hasher.update(raw_bytes)
+                                    segment_size += len(raw_bytes)
+                                line = raw_bytes.decode("utf-8", errors="replace").strip()
+                                if not line:
+                                    continue
+                                result["checked_lines"] += 1
+                                segment_stats["lines"] += 1
+                                try:
+                                    entry = json.loads(line)
+                                except json.JSONDecodeError:
+                                    add_error(segment_name, line_no, "invalid JSON")
+                                    continue
+                                if not isinstance(entry, dict):
+                                    add_error(segment_name, line_no, "entry is not a JSON object")
+                                    continue
+                                if collect_entries:
+                                    entries.append(entry)
+                                if entry_callback is not None:
+                                    entry_callback(entry)
+
+                                chain_keys = {"seq", "prev_hash", "entry_hash"}
+                                present = chain_keys.intersection(entry.keys())
+                                if not present:
+                                    result["legacy_entries"] += 1
+                                    segment_stats["legacy_entries"] += 1
+                                    continue
+                                if len(present) != len(chain_keys):
+                                    add_error(segment_name, line_no, "incomplete chain fields")
+                                    continue
+
+                                seq = entry.get("seq")
+                                prev_hash = entry.get("prev_hash")
+                                entry_hash = entry.get("entry_hash")
+                                meta_valid = True
+                                if not _is_seq(seq):
+                                    add_error(segment_name, line_no, "invalid seq")
+                                    meta_valid = False
+                                if not _is_hex64(prev_hash):
+                                    add_error(segment_name, line_no, "invalid prev_hash")
+                                    meta_valid = False
+                                if not _is_hex64(entry_hash):
+                                    add_error(segment_name, line_no, "invalid entry_hash")
+                                    meta_valid = False
+                                if not meta_valid:
+                                    continue
+
+                                expected_hash = _compute_entry_hash(entry, self.hmac_key)
+                                if not hmac.compare_digest(expected_hash, str(entry_hash)):
+                                    add_error(segment_name, line_no, "entry_hash mismatch")
+
+                                if expected_seq is None:
+                                    if seq != 1:
+                                        add_error(segment_name, line_no, "chain does not start at seq 1")
+                                    if prev_hash != GENESIS_HASH:
+                                        add_error(segment_name, line_no, "genesis prev_hash mismatch")
+                                else:
+                                    if seq != expected_seq:
+                                        add_error(
+                                            segment_name,
+                                            line_no,
+                                            f"seq gap: expected {expected_seq}, got {seq}",
+                                        )
+                                    if prev_hash != expected_prev_hash:
+                                        add_error(segment_name, line_no, "prev_hash mismatch")
+
+                                result["chained_entries"] += 1
+                                segment_stats["chained_entries"] += 1
+                                if result["first_seq"] is None:
+                                    result["first_seq"] = seq
+                                result["last_seq"] = seq
+                                result["head_hash"] = entry_hash
+                                expected_seq = int(seq) + 1
+                                expected_prev_hash = str(entry_hash)
+                        if hasher is not None:
+                            segment_stats["size"] = segment_size
+                            segment_stats["sha256"] = hasher.hexdigest()
+                        segment_stats["invalid_entries"] = invalid_entries - invalid_before
+                        result["segments"].append(segment_stats)
+                    if self.anchor_path is not None:
+                        try:
+                            anchor_exists = self.anchor_path.exists()
+                            if anchor_exists:
+                                anchor_raw = self.anchor_path.read_text(encoding="utf-8", errors="replace")
+                        except OSError as exc:
+                            anchor_read_error = str(exc)
+                    if self.anchor_history_path is not None:
+                        try:
+                            anchor_history_exists = self.anchor_history_path.exists()
+                            if anchor_history_exists:
+                                anchor_history_raw = self.anchor_history_path.read_text(
+                                    encoding="utf-8", errors="replace"
+                                )
+                        except OSError as exc:
+                            anchor_history_read_error = str(exc)
+        except OSError as exc:
+            self._set_last_error(str(exc))
+            logger.warning("audit verify failed: %s", exc)
+            add_error(self.path.name if self.path is not None else "", 0, "audit read failed")
+
+        result["invalid_entries"] = invalid_entries
+        result["errors"] = errors
+        anchor_info = self._evaluate_anchor(
+            result,
+            exists=anchor_exists,
+            raw=anchor_raw,
+            read_error=anchor_read_error,
+        )
+        result["anchor"] = anchor_info
+        anchor_history_info = self._evaluate_anchor_history(
+            result,
+            anchor_exists=anchor_exists,
+            anchor_raw=anchor_raw,
+            anchor_read_error=anchor_read_error,
+            exists=anchor_history_exists,
+            raw=anchor_history_raw,
+            read_error=anchor_history_read_error,
+        )
+        result["anchor_history"] = anchor_history_info
+        result["valid"] = (
+            invalid_entries == 0
+            and anchor_info["valid"] is not False
+            and anchor_history_info["valid"] is not False
+        )
+        anchor_evidence = (
+            self._build_anchor_evidence(
+                anchor_exists=anchor_exists,
+                anchor_raw=anchor_raw,
+                anchor_read_error=anchor_read_error,
+                anchor_history_exists=anchor_history_exists,
+                anchor_history_raw=anchor_history_raw,
+                anchor_history_read_error=anchor_history_read_error,
+            )
+            if collect_anchor_evidence
+            else None
+        )
+        return result, entries, anchor_evidence
+
+    def _build_anchor_evidence(
+        self,
+        *,
+        anchor_exists: bool,
+        anchor_raw: str | None,
+        anchor_read_error: str | None,
+        anchor_history_exists: bool,
+        anchor_history_raw: str | None,
+        anchor_history_read_error: str | None,
+    ) -> dict[str, Any]:
+        """构造离线证据包中的锚点/锚点历史原始证据（只含公开信息，不含密钥）。"""
+        parsed_anchor: dict[str, Any] | None = None
+        if anchor_exists and anchor_raw is not None:
+            try:
+                loaded_anchor = json.loads(anchor_raw)
+            except json.JSONDecodeError:
+                loaded_anchor = None
+            if isinstance(loaded_anchor, dict):
+                parsed_anchor = loaded_anchor
+        parsed_history: list[dict[str, Any]] | None = None
+        history_parse_error: str | None = None
+        if anchor_history_exists and anchor_history_raw is not None:
+            rows: list[dict[str, Any]] = []
+            for line_no, raw_line in enumerate(anchor_history_raw.splitlines(), start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    history_parse_error = f"anchor history invalid JSON at line {line_no}"
+                    break
+                if not isinstance(row, dict):
+                    history_parse_error = f"anchor history malformed at line {line_no}"
+                    break
+                rows.append(row)
+            if history_parse_error is None:
+                parsed_history = rows
+        return {
+            "anchor_configured": self.anchor_path is not None,
+            "anchor_exists": anchor_exists,
+            "anchor": parsed_anchor,
+            "anchor_read_error": anchor_read_error is not None,
+            "history_configured": self.anchor_history_path is not None,
+            "history_exists": anchor_history_exists,
+            "history": parsed_history,
+            "history_parse_error": history_parse_error,
+            "history_read_error": anchor_history_read_error is not None,
+        }
+
+    def verify(self) -> dict[str, Any]:
+        """校验全部归档段与当前文件的哈希链完整性，返回可机器读取的校验报告。"""
+        result, _, _ = self._verify_impl(collect_entries=False)
+        return result
+
+    def _build_bundle_manifest(
+        self, report: dict[str, Any], generated_at: str, generated_by: str
+    ) -> dict[str, Any]:
+        """按统一结构组装并签名证据包 manifest（全量与流式导出共用）。"""
+        manifest: dict[str, Any] = {
+            "version": 1,
+            "generated_at": generated_at,
+            "generated_by": generated_by,
+            "enabled": report["enabled"],
+            "algorithm": report["algorithm"],
+            "first_seq": report["first_seq"],
+            "last_seq": report["last_seq"],
+            "head_hash": report["head_hash"],
+            "checked_lines": report["checked_lines"],
+            "chained_entries": report["chained_entries"],
+            "legacy_entries": report["legacy_entries"],
+            "invalid_entries": report["invalid_entries"],
+            "segment_count": report["segment_count"],
+            "segments": report["segments"],
+            "anchor": report["anchor"],
+            "anchor_history": report["anchor_history"],
+        }
+        if self.signing_key is not None:
+            manifest["signature_algorithm"] = "ed25519"
+            manifest["key_id"] = self.signing_key_id
+            manifest["public_key"] = self.public_key_b64
+            manifest["signature"] = _compute_ed25519_signature(manifest, self.signing_key)
+        elif self.signing_requested:
+            manifest["signature_algorithm"] = "ed25519"
+            manifest["signature"] = None
+        elif self.hmac_key:
+            manifest["signature"] = _compute_manifest_signature(manifest, self.hmac_key)
+        else:
+            manifest["signature"] = None
+        return manifest
+
+    def export_bundle(self, generated_by: str = "anonymous") -> dict[str, Any]:
+        """导出完整审计证据包：已解析条目 + 锚点原始证据 + 带签名的 manifest（与校验同一把读锁）。"""
+        report, entries, anchor_evidence = self._verify_impl(
+            collect_entries=True, collect_anchor_evidence=True
+        )
+        generated_at = utc_now()
+        manifest = self._build_bundle_manifest(report, generated_at, generated_by)
+        return {
+            "bundle_version": 1,
+            "generated_at": generated_at,
+            "generated_by": generated_by,
+            "manifest": manifest,
+            "anchor_evidence": anchor_evidence,
+            "entries": entries,
+        }
+
+    def spool_export_stream(
+        self, file_path: str | os.PathLike[str], generated_by: str = "anonymous"
+    ) -> dict[str, Any]:
+        """把审计证据包流式写入本地临时文件（NDJSON），内存不随条目总量增长。
+
+        行顺序固定：header → 逐条 entry → manifest → anchor_evidence → end。
+        全部写入在同一把读锁内完成，保证 manifest 与逐条 entry 一致；写失败抛出
+        AuditExportStreamError，调用方负责清理临时文件。
+        """
+        generated_at = utc_now()
+        out_path = Path(file_path)
+        entries_written = 0
+        manifest: dict[str, Any] = {}
+
+        try:
+            with out_path.open("wb") as handle:
+                def write_record(payload: dict[str, Any]) -> None:
+                    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                        "utf-8"
+                    )
+                    try:
+                        handle.write(raw + b"\n")
+                    except OSError as exc:
+                        raise AuditExportStreamError(
+                            f"failed to write export stream: {exc}"
+                        ) from exc
+
+                def on_entry(entry: dict[str, Any]) -> None:
+                    nonlocal entries_written
+                    write_record({"type": "entry", "entry": entry})
+                    entries_written += 1
+
+                write_record(
+                    {
+                        "type": "header",
+                        "stream_version": 1,
+                        "generated_at": generated_at,
+                        "generated_by": generated_by,
+                        "algorithm": self.algorithm,
+                    }
+                )
+                report, _, anchor_evidence = self._verify_impl(
+                    collect_entries=False,
+                    collect_anchor_evidence=True,
+                    entry_callback=on_entry,
+                )
+                manifest = self._build_bundle_manifest(report, generated_at, generated_by)
+                write_record({"type": "manifest", "manifest": manifest})
+                write_record({"type": "anchor_evidence", "anchor_evidence": anchor_evidence})
+                write_record(
+                    {"type": "end", "complete": True, "entry_count": entries_written}
+                )
+                handle.flush()
+        except AuditExportStreamError:
+            raise
+        except OSError as exc:
+            raise AuditExportStreamError(f"failed to write export stream: {exc}") from exc
+        return {
+            "stream_version": 1,
+            "generated_at": generated_at,
+            "generated_by": generated_by,
+            "entry_count": entries_written,
+            "size_bytes": out_path.stat().st_size,
+            "manifest": manifest,
+        }
+
+    def export_checkpoint(self, generated_by: str = "anonymous") -> dict[str, Any]:
+        """导出紧凑的审计链头检查点（与校验同一把读锁），供外部留存后离线防完整回滚。"""
+        report, _, _ = self._verify_impl(
+            collect_entries=False, collect_anchor_evidence=False
+        )
+        checkpoint: dict[str, Any] = {
+            "checkpoint_version": 1,
+            "generated_at": utc_now(),
+            "generated_by": generated_by,
+            "enabled": report["enabled"],
+            "algorithm": report["algorithm"],
+            "first_seq": report["first_seq"],
+            "last_seq": report["last_seq"],
+            "head_hash": report["head_hash"],
+            "checked_lines": report["checked_lines"],
+            "chained_entries": report["chained_entries"],
+            "legacy_entries": report["legacy_entries"],
+            "invalid_entries": report["invalid_entries"],
+            "segment_count": report["segment_count"],
+            "anchor": report["anchor"],
+            "anchor_history": report["anchor_history"],
+        }
+        if self.signing_key is not None:
+            checkpoint["signature_algorithm"] = "ed25519"
+            checkpoint["key_id"] = self.signing_key_id
+            checkpoint["public_key"] = self.public_key_b64
+            checkpoint["signature"] = _compute_ed25519_signature(checkpoint, self.signing_key)
+        elif self.signing_requested:
+            checkpoint["signature_algorithm"] = "ed25519"
+            checkpoint["signature"] = None
+        elif self.hmac_key:
+            checkpoint["signature_algorithm"] = "hmac-sha256"
+            checkpoint["signature"] = _compute_manifest_signature(checkpoint, self.hmac_key)
+        else:
+            checkpoint["signature_algorithm"] = "none"
+            checkpoint["signature"] = None
+        return checkpoint
+
+    def summary(
+        self,
+        *,
+        hours: int = 24,
+        tenant: str | None = None,
+        max_entries: int = 100_000,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "enabled": self.enabled,
+            "hours": hours,
+            "scope": tenant or "all",
+            "total": 0,
+            "by_risk_level": {},
+            "by_status_code": {},
+            "by_endpoint": {},
+            "by_tenant": {},
+            "avg_latency_ms": None,
+            "latest_ts": None,
+        }
+        if not self.enabled or self.path is None or self._lock_path is None:
+            return result
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        risks: Counter[str] = Counter()
+        statuses: Counter[str] = Counter()
+        endpoints: Counter[str] = Counter()
+        tenants: Counter[str] = Counter()
+        latencies: list[float] = []
+        latest_ts: str | None = None
+        total = 0
+
+        try:
+            with self._lock:
+                with _interprocess_lock(self._lock_path):
+                    lines: deque[str] = deque(maxlen=max_entries)
+                    for path in (*self._segment_paths(), self.path):
+                        if not path.exists():
+                            continue
+                        with path.open("r", encoding="utf-8", errors="replace") as handle:
+                            for line in handle:
+                                lines.append(line)
+        except OSError as exc:
+            self._set_last_error(str(exc))
+            logger.warning("audit summary read failed: %s", exc)
+            return result
+
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            raw_ts = entry.get("ts")
+            try:
+                observed_at = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                if observed_at.tzinfo is None:
+                    observed_at = observed_at.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                continue
+            if observed_at < cutoff:
+                continue
+            if tenant is not None and entry.get("tenant") != tenant:
+                continue
+
+            total += 1
+            risks[str(entry.get("risk_level") or "unknown")] += 1
+            statuses[str(entry.get("status", 0))] += 1
+            endpoints[str(entry.get("endpoint") or "unknown")] += 1
+            tenants[str(entry.get("tenant") or "unknown")] += 1
+            latency = entry.get("latency_ms")
+            if isinstance(latency, (int, float)):
+                latencies.append(float(latency))
+            ts_text = str(raw_ts)
+            if latest_ts is None or ts_text > latest_ts:
+                latest_ts = ts_text
+
+        result.update(
+            {
+                "total": total,
+                "by_risk_level": dict(risks),
+                "by_status_code": dict(statuses),
+                "by_endpoint": dict(endpoints),
+                "by_tenant": dict(tenants),
+                "avg_latency_ms": round(sum(latencies) / len(latencies), 3) if latencies else None,
+                "latest_ts": latest_ts,
+            }
+        )
+        return result
+
+    def query(
+        self,
+        *,
+        hours: int = 24,
+        tenant: str | None = None,
+        endpoint: str | None = None,
+        risk_level: str | None = None,
+        status: int | None = None,
+        request_id: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """按条件分页检索审计明细（最新在前），跨所有归档段与当前文件。"""
+        offset = max(0, offset)
+        limit = max(1, min(limit, 200))
+        result: dict[str, Any] = {
+            "enabled": self.enabled,
+            "hours": hours,
+            "scope": tenant or "all",
+            "total": 0,
+            "offset": offset,
+            "limit": limit,
+            "returned": 0,
+            "has_more": False,
+            "items": [],
+        }
+        if not self.enabled or self.path is None or self._lock_path is None:
+            return result
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        newest_window: deque[dict[str, Any]] = deque(maxlen=offset + limit)
+        total = 0
+
+        try:
+            with self._lock:
+                with _interprocess_lock(self._lock_path):
+                    for path in (*self._segment_paths(), self.path):
+                        if not path.exists():
+                            continue
+                        with path.open("r", encoding="utf-8", errors="replace") as handle:
+                            for line in handle:
+                                try:
+                                    entry = json.loads(line)
+                                except json.JSONDecodeError:
+                                    continue
+                                if not isinstance(entry, dict):
+                                    continue
+                                raw_ts = entry.get("ts")
+                                try:
+                                    observed_at = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                                    if observed_at.tzinfo is None:
+                                        observed_at = observed_at.replace(tzinfo=timezone.utc)
+                                except (TypeError, ValueError):
+                                    continue
+                                if observed_at < cutoff:
+                                    continue
+                                if tenant is not None and entry.get("tenant") != tenant:
+                                    continue
+                                if endpoint is not None and entry.get("endpoint") != endpoint:
+                                    continue
+                                if risk_level is not None and entry.get("risk_level") != risk_level:
+                                    continue
+                                if status is not None and entry.get("status") != status:
+                                    continue
+                                if request_id is not None and entry.get("request_id") != request_id:
+                                    continue
+                                total += 1
+                                newest_window.append(entry)
+        except OSError as exc:
+            self._set_last_error(str(exc))
+            logger.warning("audit query read failed: %s", exc)
+            return result
+
+        items = list(reversed(newest_window))[offset : offset + limit]
+        result.update(
+            {
+                "total": total,
+                "returned": len(items),
+                "has_more": offset + len(items) < total,
+                "items": items,
+            }
+        )
+        return result
