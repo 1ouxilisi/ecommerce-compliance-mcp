@@ -17,6 +17,8 @@ manifest 暴露公钥与 `key_id`，离线验签只需公钥即可验证，无�
 运行期每次追加前校验“剩余空间 >= 保留阈值 + 本条记录字节数”，不足时拒绝写入并计入失败关闭。
 默认开启 `AUDIT_FSYNC=1`：每条审计记录写入后执行 flush + fsync，确认落盘后才更新锚点；
 fsync 失败时回滚本次未同步的追加并计入写入失败（失败关闭），恢复后自动继续；生产环境必须为 1。
+在 POSIX 平台上 `AUDIT_FSYNC=1` 还会对审计文件、轮转归档、锚点替换与锚点历史所在目录执行 fsync，
+确保新建/重命名后的目录项在断电后仍可恢复（Windows 开发环境自动跳过目录 fsync）。
 """
 
 from __future__ import annotations
@@ -100,6 +102,23 @@ def sanitize_request_id(value: str | None) -> str:
 def hash_texts(texts: list[str]) -> str:
     serialized = json.dumps(texts, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _directory_fsync_supported() -> bool:
+    """POSIX 支持对目录 fd 执行 fsync；Windows 无法打开目录句柄，开发环境跳过。"""
+    return os.name != "nt"
+
+
+def _fsync_directory(path: Path) -> None:
+    """确保持久化目录项变更（文件新建、轮转重命名、锚点原子替换）；Windows 为 no-op。"""
+    if not _directory_fsync_supported():
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(path), flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _path_lock(path: Path) -> threading.Lock:
@@ -905,6 +924,11 @@ class AuditLog:
         except OSError:
             return None
 
+    @property
+    def dir_fsync_enabled(self) -> bool:
+        """当前平台与配置下是否实际执行父目录 fsync（POSIX 且 AUDIT_FSYNC 开启）。"""
+        return bool(self.fsync and _directory_fsync_supported())
+
     def status(self) -> dict[str, Any]:
         """返回进程内审计运行时状态（不含路径与密钥，不扫描审计日志）。"""
         self.refresh_revocation_list()
@@ -960,6 +984,7 @@ class AuditLog:
             "max_bytes": self.max_bytes,
             "min_free_bytes": self.min_free_bytes,
             "fsync_enabled": self.fsync,
+            "dir_fsync_enabled": self.dir_fsync_enabled,
             "disk_free_bytes": disk_free_bytes,
             "disk_low": disk_low,
             "records_written": records_written,
@@ -1077,6 +1102,10 @@ class AuditLog:
                 handle.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            try:
+                _fsync_directory(self.anchor_history_path.parent)
+            except OSError as exc:
+                raise OSError(f"anchor history directory fsync failed: {exc}") from exc
             return True, None
         except Exception as exc:
             return False, str(exc)
@@ -1105,6 +1134,7 @@ class AuditLog:
         tmp_path = self.anchor_path.with_name(
             f".{self.anchor_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
         )
+        anchor_dir_sync_error: OSError | None = None
         try:
             self.anchor_path.parent.mkdir(parents=True, exist_ok=True)
             with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
@@ -1112,6 +1142,12 @@ class AuditLog:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, self.anchor_path)
+            try:
+                _fsync_directory(self.anchor_path.parent)
+            except OSError as exc:
+                # 锚点替换已可见但目录项未确认落盘：仍尽力保持锚点历史与当前锚点一致，
+                # 同时按锚点失败失败关闭，避免后续成功写入造成历史链 anchor seq 跳号。
+                anchor_dir_sync_error = OSError(f"audit anchor directory fsync failed: {exc}")
         except OSError as exc:
             self._note_failure(str(exc), kind="anchor")
             logger.warning("audit anchor write failed: %s", exc)
@@ -1119,6 +1155,15 @@ class AuditLog:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            return False
+        if anchor_dir_sync_error is not None:
+            message = str(anchor_dir_sync_error)
+            if self.anchor_history_path is not None:
+                history_ok, history_error = self._append_anchor_history(anchor)
+                if not history_ok:
+                    message = f"{message}; anchor history write failed: {history_error}"
+            self._note_failure(message, kind="anchor")
+            logger.warning("audit anchor write failed: %s", message)
             return False
         if self.anchor_history_path is not None:
             history_ok, history_error = self._append_anchor_history(anchor)
@@ -1223,10 +1268,18 @@ class AuditLog:
                             current_size = 0
                         if current_size > 0 and current_size + line_bytes > self.max_bytes:
                             self.path.replace(self._next_segment_path())
+                            if self.fsync:
+                                try:
+                                    _fsync_directory(self.path.parent)
+                                except OSError as exc:
+                                    raise OSError(
+                                        f"audit directory fsync failed: {exc}"
+                                    ) from exc
                     previous_size = 0
                     if self.fsync:
                         previous_size = self.path.stat().st_size if self.path.exists() else 0
                     sync_error: OSError | None = None
+                    sync_label = "audit fsync failed"
                     with self.path.open("a", encoding="utf-8", newline="\n") as handle:
                         handle.write(line + "\n")
                         if self.fsync:
@@ -1235,9 +1288,15 @@ class AuditLog:
                                 os.fsync(handle.fileno())
                             except OSError as exc:
                                 sync_error = exc
+                    if sync_error is None and self.fsync:
+                        try:
+                            _fsync_directory(self.path.parent)
+                        except OSError as exc:
+                            sync_error = exc
+                            sync_label = "audit directory fsync failed"
                     if sync_error is not None:
                         self._rollback_failed_append(previous_size)
-                        raise OSError(f"audit fsync failed: {sync_error}") from sync_error
+                        raise OSError(f"{sync_label}: {sync_error}") from sync_error
                     anchor_ok = self._write_anchor(next_seq, str(payload["entry_hash"]))
         except Exception as exc:  # 审计异常必须转为可观测失败，不能悄无声息丢记录
             self._note_failure(str(exc), kind="write")
@@ -1942,10 +2001,12 @@ class AuditLog:
             logger.error("audit storage check failed; refusing to start: %s", message)
             raise AuditStorageSpaceError(message)
         logger.info(
-            "audit storage check passed: free_bytes=%d min_free_bytes=%d fsync_enabled=%s",
+            "audit storage check passed: free_bytes=%d min_free_bytes=%d fsync_enabled=%s "
+            "dir_fsync_enabled=%s",
             disk_free_bytes,
             self.min_free_bytes,
             self.fsync,
+            self.dir_fsync_enabled,
         )
         return disk_free_bytes
 

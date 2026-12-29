@@ -281,6 +281,13 @@ def main(argv: list[str] | None = None) -> int:
         f"audit_fsync_enabled={'1' if b'ecommerce_compliance_audit_fsync_enabled 1' in raw else 'missing'}",
     )
 
+    add(
+        "metrics_audit_dir_fsync",
+        status == 200 and b"ecommerce_compliance_audit_dir_fsync_enabled 1" in raw,
+        status,
+        f"audit_dir_fsync_enabled={'1' if b'ecommerce_compliance_audit_dir_fsync_enabled 1' in raw else 'missing'}",
+    )
+
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
     body = _json_body(raw) or {}
     verify_data = body.get("data") if isinstance(body, dict) else None
@@ -339,6 +346,15 @@ def main(argv: list[str] | None = None) -> int:
         and audit_status.get("fsync_enabled") is True,
         status,
         f"fsync_enabled={(audit_status or {}).get('fsync_enabled')}",
+    )
+    add(
+        "audit_dir_fsync_guard",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(audit_status, dict)
+        and audit_status.get("dir_fsync_enabled") is True,
+        status,
+        f"dir_fsync_enabled={(audit_status or {}).get('dir_fsync_enabled')}",
     )
 
     if not args.skip_mcp:

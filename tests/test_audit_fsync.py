@@ -1,4 +1,4 @@
-"""v0.13.0 审计写入落盘耐久（AUDIT_FSYNC）测试。"""
+"""v0.14.0 审计写入落盘耐久（AUDIT_FSYNC）测试。"""
 
 from __future__ import annotations
 
@@ -124,7 +124,8 @@ def test_fsync_called_for_each_record_and_can_be_disabled(
     durable = AuditLog(str(tmp_path / "durable.jsonl"), fsync=True)
     assert durable.record(_entry(1)) is True
     assert durable.record(_entry(2)) is True
-    assert state.calls == 2
+    # 每条记录先 fsync 文件；POSIX 平台还会 fsync 审计父目录固化目录项
+    assert state.calls == 2 * (2 if durable.dir_fsync_enabled else 1)
     assert durable.status()["fsync_enabled"] is True
 
     disabled_calls_before = state.calls

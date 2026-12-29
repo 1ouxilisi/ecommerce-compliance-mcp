@@ -1,0 +1,116 @@
+{
+  "version": "0.14.0",
+  "passed": true,
+  "checks": [
+    {
+      "name": "production_stack_v0_14_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.14.0 mcp_image=ecommerce-compliance-mcp:0.14.0-mcp"
+    },
+    {
+      "name": "api_dir_fsync_status_default",
+      "passed": true,
+      "detail": "fsync_enabled=True dir_fsync_enabled=True min_free=67108864 healthy=True"
+    },
+    {
+      "name": "metrics_audit_dir_fsync_gauge",
+      "passed": true,
+      "detail": "fsync_gauge=1.0 dir_fsync_gauge=1.0"
+    },
+    {
+      "name": "healthz_readyz_contract_preserved",
+      "passed": true,
+      "detail": "mcp_status=200 api_ready=200"
+    },
+    {
+      "name": "container_logs_dir_fsync_startup",
+      "passed": true,
+      "detail": "api_log_matches=1 mcp_log_matches=1"
+    },
+    {
+      "name": "production_rejects_fsync_off_api",
+      "passed": true,
+      "detail": "exit=3 err=invalid production configuration: AUDIT_FSYNC must be 1"
+    },
+    {
+      "name": "production_rejects_fsync_off_mcp",
+      "passed": true,
+      "detail": "exit=1 err=invalid production MCP configuration: AUDIT_FSYNC must be 1"
+    },
+    {
+      "name": "runtime_tmpfs_container_ready",
+      "passed": true,
+      "detail": "fsync=True dir_fsync=True startup_free=8388608"
+    },
+    {
+      "name": "runtime_dir_fsync_initial_write_ok",
+      "passed": true,
+      "detail": "http=200 records=1 anchor_seq=1"
+    },
+    {
+      "name": "runtime_audit_dir_fsync_failure_rolls_back",
+      "passed": true,
+      "detail": "http=503 audit_lines=1 anchor_seq=1 err=audit directory fsync failed: [Errno 5] Input/output error"
+    },
+    {
+      "name": "runtime_audit_dir_fsync_failure_health_and_metrics_degrade",
+      "passed": true,
+      "detail": "health=degraded ready=503 healthy=0.0"
+    },
+    {
+      "name": "runtime_audit_dir_fsync_recovers_auto",
+      "passed": true,
+      "detail": "http=200 records=2 write_failures=1 consecutive=0 verify=1/2 anchor_seq=2"
+    },
+    {
+      "name": "runtime_anchor_dir_fsync_failure_fails_closed",
+      "passed": true,
+      "detail": "http=503 records=3 anchor_failures=1 history_lines=3 err=audit anchor directory fsync failed: [Errno 5] Input/output error"
+    },
+    {
+      "name": "runtime_anchor_dir_fsync_recovers_keeps_history_chain",
+      "passed": true,
+      "detail": "http=200 records=4 anchor_writes=3 anchor_seq=4"
+    },
+    {
+      "name": "runtime_history_dir_fsync_failure_fails_closed",
+      "passed": true,
+      "detail": "http=503 records=5 anchor_failures=2 history_lines=5 err=anchor history write failed: anchor history directory fsync failed: [Errno 5] Input/output error"
+    },
+    {
+      "name": "runtime_history_dir_fsync_recovers_auto",
+      "passed": true,
+      "detail": "http=200 records=6 anchor_writes=4 anchor_failures=2 verify=1/6"
+    },
+    {
+      "name": "runtime_dir_fsync_failure_logs_without_path",
+      "passed": true,
+      "detail": "audit_dir_fail_logged=True anchor_dir_fail_logged=True history_dir_fail_logged=True"
+    },
+    {
+      "name": "rotation_tmpfs_container_ready",
+      "passed": true,
+      "detail": "dir_fsync=True healthy=True"
+    },
+    {
+      "name": "rotation_dir_fsync_failure_keeps_segment_and_fails_closed",
+      "passed": true,
+      "detail": "http=503 segments=['audit.jsonl.00000001'] write_failures=1 err=audit directory fsync failed: [Errno 5] Input/output error"
+    },
+    {
+      "name": "rotation_dir_fsync_recovers_auto",
+      "passed": true,
+      "detail": "http=200 records=2 segments=['audit.jsonl.00000001'] verify=1/2"
+    },
+    {
+      "name": "temp_containers_cleaned",
+      "passed": true,
+      "detail": "remaining=none"
+    },
+    {
+      "name": "real_audit_log_untouched_and_prod_healthy",
+      "passed": true,
+      "detail": "sha256_prefix=b158ea20beb04b9e prod_healthy=True dir_fsync=True"
+    }
+  ]
+}
