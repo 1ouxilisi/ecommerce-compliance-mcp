@@ -153,7 +153,7 @@ def main() -> None:
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(render_markdown(rows, summary), encoding="utf-8")
+        out_path.write_text(render_markdown(rows, summary), encoding="utf-8", newline="\n")
         print(f"report written: {args.out}")
 
 
