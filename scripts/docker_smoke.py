@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.10.0",
+            "APP_VERSION=0.11.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.10.0", "版本 0.10.0")
+        assert_true(health["service_version"] == "0.11.0", "版本 0.11.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -363,6 +363,15 @@ def main() -> int:
             "未配置锚点历史链时 anchor_history_configured=false",
         )
         assert_true(
+            audit_status["startup_verify_enabled"] is True
+            and audit_status["startup_verify_performed"] is True
+            and audit_status["startup_verify_valid"] is True
+            and audit_status["startup_verify_error"] is None
+            and audit_status["startup_verify_checked_lines"] == 0
+            and audit_status["startup_verify_segments"] == 0,
+            "启动期审计链预检已启用并完成（容器初始空日志）",
+        )
+        assert_true(
             audit_status["records_written"] == 2 and audit_status["write_failures"] == 0,
             "审计写入计数 2 且无失败",
         )
@@ -408,6 +417,11 @@ def main() -> int:
         assert_true(
             "ecommerce_compliance_audit_anchor_history_configured 0" in metrics_text,
             "/metrics 暴露锚点历史链开关（默认 0）",
+        )
+        assert_true(
+            "ecommerce_compliance_audit_startup_verify_enabled 1" in metrics_text
+            and "ecommerce_compliance_audit_startup_verify_valid 1" in metrics_text,
+            "/metrics 暴露启动期审计链预检状态",
         )
         assert_true(
             'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in metrics_text
@@ -1129,7 +1143,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.10.0", "MCP 版本 0.10.0")
+            assert_true(mcp_ready["service_version"] == "0.11.0", "MCP 版本 0.11.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

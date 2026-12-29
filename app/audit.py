@@ -50,6 +50,10 @@ class AuditExportStreamError(Exception):
     """流式审计导出临时文件写入失败。"""
 
 
+class AuditStartupVerificationError(RuntimeError):
+    """启动期审计链预检失败：拒绝在损坏/被篡改的审计历史上继续服务。"""
+
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 GENESIS_HASH = "0" * 64
@@ -385,6 +389,7 @@ class AuditLog:
         anchor_path: str | None = None,
         anchor_history_path: str | None = None,
         fail_closed: bool | None = None,
+        verify_on_start: bool | None = None,
         signing_private_key_path: str | None = None,
         signing_private_key_pem: str | None = None,
         signing_key_id: str | None = None,
@@ -416,6 +421,20 @@ class AuditLog:
             if fail_closed is not None
             else _parse_bool(os.getenv("AUDIT_FAIL_CLOSED"), False)
         )
+        self.verify_on_start = (
+            bool(verify_on_start)
+            if verify_on_start is not None
+            else _parse_bool(os.getenv("AUDIT_VERIFY_ON_START"), True)
+        )
+        self.startup_verify_enabled = self.verify_on_start
+        self.startup_verify_performed = False
+        self.startup_verify_valid: bool | None = None
+        self.startup_verify_checked_at: str | None = None
+        self.startup_verify_checked_lines = 0
+        self.startup_verify_segments = 0
+        self.startup_verify_first_seq: int | None = None
+        self.startup_verify_last_seq: int | None = None
+        self.startup_verify_error: str | None = None
         self.enabled = False
         self.last_error: str | None = None
         self.last_error_at: str | None = None
@@ -860,6 +879,14 @@ class AuditLog:
             anchor_failures = self.anchor_failures
             last_error = self.last_error
             last_error_at = self.last_error_at
+            startup_verify_performed = self.startup_verify_performed
+            startup_verify_valid = self.startup_verify_valid
+            startup_verify_checked_at = self.startup_verify_checked_at
+            startup_verify_checked_lines = self.startup_verify_checked_lines
+            startup_verify_segments = self.startup_verify_segments
+            startup_verify_first_seq = self.startup_verify_first_seq
+            startup_verify_last_seq = self.startup_verify_last_seq
+            startup_verify_error = self.startup_verify_error
         return {
             "enabled": self.enabled,
             "configured": self.path is not None,
@@ -890,6 +917,15 @@ class AuditLog:
             "anchor_writes": anchor_writes,
             "anchor_failures": anchor_failures,
             "consecutive_failures": consecutive_failures,
+            "startup_verify_enabled": self.startup_verify_enabled,
+            "startup_verify_performed": startup_verify_performed,
+            "startup_verify_valid": startup_verify_valid,
+            "startup_verify_checked_at": startup_verify_checked_at,
+            "startup_verify_checked_lines": startup_verify_checked_lines,
+            "startup_verify_segments": startup_verify_segments,
+            "startup_verify_first_seq": startup_verify_first_seq,
+            "startup_verify_last_seq": startup_verify_last_seq,
+            "startup_verify_error": startup_verify_error,
             "last_error": last_error,
             "last_error_at": last_error_at,
         }
@@ -1712,6 +1748,67 @@ class AuditLog:
         """校验全部归档段与当前文件的哈希链完整性，返回可机器读取的校验报告。"""
         result, _, _ = self._verify_impl(collect_entries=False)
         return result
+
+    def run_startup_verification(self) -> dict[str, Any] | None:
+        """启动期全量校验审计链、锚点与锚点历史；配置开启时失败抛出异常阻止服务启动。
+
+        未启用（``AUDIT_VERIFY_ON_START=0``）或未配置审计文件时跳过并返回 None，
+        不改变旧部署与开发默认行为。校验结果摘要保留在 ``status()`` 中供探针/排障查看。
+        """
+        if not self.verify_on_start:
+            return None
+        if not self.enabled or self.path is None:
+            return None
+        report = self.verify()
+        valid = bool(report.get("valid", False))
+        errors = report.get("errors") or []
+        reasons: list[str] = []
+        for item in errors[:3]:
+            if isinstance(item, dict):
+                reasons.append(
+                    f"{item.get('segment', '')}:{item.get('line', 0)} {item.get('reason', '')}".strip()
+                )
+        anchor = report.get("anchor") or {}
+        if isinstance(anchor, dict) and anchor.get("valid") is False:
+            reasons.append(f"anchor: {anchor.get('reason') or 'invalid'}")
+        anchor_history = report.get("anchor_history") or {}
+        if isinstance(anchor_history, dict) and anchor_history.get("valid") is False:
+            reasons.append(
+                f"anchor_history: {anchor_history.get('reason') or 'invalid'}"
+            )
+        if not valid and not reasons:
+            reasons.append("audit verification reported invalid")
+        detail = "; ".join(reasons)
+        if len(errors) > 3 and valid is False:
+            detail += f"; ... {len(errors) - 3} more error(s)"
+        message = (
+            f"audit startup verification failed: {detail} "
+            f"(invalid_entries={int(report.get('invalid_entries', 0) or 0)}, "
+            f"checked_lines={int(report.get('checked_lines', 0) or 0)})"
+        )
+        with self._stats_lock:
+            self.startup_verify_performed = True
+            self.startup_verify_valid = valid
+            self.startup_verify_checked_at = report.get("checked_at")
+            self.startup_verify_checked_lines = int(report.get("checked_lines", 0) or 0)
+            self.startup_verify_segments = int(report.get("segment_count", 0) or 0)
+            self.startup_verify_first_seq = report.get("first_seq")
+            self.startup_verify_last_seq = report.get("last_seq")
+            self.startup_verify_error = None if valid else message
+        if not valid:
+            logger.error(
+                "audit startup verification failed; refusing to start: %s", message
+            )
+            raise AuditStartupVerificationError(message)
+        logger.info(
+            "audit startup verification passed: checked_lines=%d segments=%d "
+            "first_seq=%s last_seq=%s",
+            self.startup_verify_checked_lines,
+            self.startup_verify_segments,
+            self.startup_verify_first_seq,
+            self.startup_verify_last_seq,
+        )
+        return report
 
     def _build_bundle_manifest(
         self, report: dict[str, Any], generated_at: str, generated_by: str

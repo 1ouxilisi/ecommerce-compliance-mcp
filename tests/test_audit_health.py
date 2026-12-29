@@ -157,6 +157,7 @@ def test_fail_closed_rest_returns_503_and_exposes_status(
     broken_path.mkdir()
     monkeypatch.setenv("AUDIT_LOG_PATH", str(broken_path))
     monkeypatch.setenv("AUDIT_FAIL_CLOSED", "1")
+    monkeypatch.setenv("AUDIT_VERIFY_ON_START", "0")
 
     with TestClient(app) as client:
         health = client.get(HEALTH_URL).json()
@@ -205,6 +206,7 @@ def test_audit_write_failure_observable_without_fail_closed(
     broken_path.mkdir()
     monkeypatch.setenv("AUDIT_LOG_PATH", str(broken_path))
     monkeypatch.setenv("AUDIT_FAIL_CLOSED", "0")
+    monkeypatch.setenv("AUDIT_VERIFY_ON_START", "0")
 
     with TestClient(app) as client:
         resp = client.post(CHECK_URL, json={"text": "正常描述"})

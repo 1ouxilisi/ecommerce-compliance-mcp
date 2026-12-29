@@ -128,6 +128,7 @@ async def lifespan(app: FastAPI):
         _env_int("RATE_LIMIT_PER_MINUTE", 10)
     )
     app.state.audit = AuditLog(os.getenv("AUDIT_LOG_PATH", "").strip())
+    app.state.audit.run_startup_verification()
     app.state.metrics = Metrics()
     if app.state.app_env in ("production", "prod"):
         config_errors = production_config_errors(
@@ -142,7 +143,7 @@ async def lifespan(app: FastAPI):
         "service started: version=%s app_env=%s rules=%s groups=%d keywords=%d "
         "auth_enabled=%s auth_source=%s auth_keys=%d auth_active=%d auth_expired=%d "
         "audit_enabled=%s "
-        "audit_fail_closed=%s docs_enabled=%s max_request_bytes=%d "
+        "audit_fail_closed=%s audit_verify_on_start=%s docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
         __version__,
         app.state.app_env,
@@ -156,6 +157,7 @@ async def lifespan(app: FastAPI):
         int(auth_health.get("expired", 0)),
         app.state.audit.enabled,
         app.state.audit.fail_closed,
+        app.state.audit.verify_on_start,
         app.state.docs_enabled,
         app.state.max_request_bytes,
         len(getattr(app.state, "cors_origins", [])),
@@ -363,6 +365,9 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "revocation_list_version": None,
         "revocation_list_load_count": 0,
         "anchor_history_configured": False,
+        "startup_verify_enabled": False,
+        "startup_verify_performed": False,
+        "startup_verify_valid": None,
         "records_written": 0,
         "write_failures": 0,
         "anchor_writes": 0,
@@ -442,6 +447,12 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_anchor_history_configured Whether an append-only anchor history journal is configured.",
         "# TYPE ecommerce_compliance_audit_anchor_history_configured gauge",
         f"ecommerce_compliance_audit_anchor_history_configured {int(bool(audit_status.get('anchor_history_configured', False)))}",
+        "# HELP ecommerce_compliance_audit_startup_verify_enabled Whether startup audit chain verification is enabled.",
+        "# TYPE ecommerce_compliance_audit_startup_verify_enabled gauge",
+        f"ecommerce_compliance_audit_startup_verify_enabled {int(bool(audit_status.get('startup_verify_enabled', False)))}",
+        "# HELP ecommerce_compliance_audit_startup_verify_valid Whether the startup audit chain verification ran and passed (1) or not (0).",
+        "# TYPE ecommerce_compliance_audit_startup_verify_valid gauge",
+        f"ecommerce_compliance_audit_startup_verify_valid {int(bool(audit_status.get('startup_verify_valid', False)))}",
         "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
         "# TYPE ecommerce_compliance_audit_records_written_total counter",
         f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",

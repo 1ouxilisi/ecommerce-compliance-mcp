@@ -413,6 +413,11 @@ def test_revocation_api_status_metrics_verify_and_fail_closed(
     )
     admin = {"X-API-Key": "rev-admin"}
 
+    # 本用例验证运行期“旧锚点被吊销后由下一次写入重签新锚点”的恢复/降级行为，
+    # 属于轮换过渡窗口；v0.11.0 默认启动预检会在发现旧锚点签名密钥已吊销时直接拒绝启动，
+    # 此处显式关闭启动预检以单独覆盖运行期语义。
+    monkeypatch.setenv("AUDIT_VERIFY_ON_START", "0")
+
     with TestClient(app) as client:
         health = client.get(HEALTH_URL).json()
         assert health["status"] == "ok"

@@ -259,9 +259,11 @@ def main(argv: list[str] | None = None) -> int:
         and b"ecommerce_compliance_auth_expired_keys" in raw
         and b"ecommerce_compliance_auth_reloads_total" in raw
         and b"ecommerce_compliance_auth_reload_errors_total" in raw
-        and b"ecommerce_compliance_auth_store_errors_total 0" in raw,
+        and b"ecommerce_compliance_auth_store_errors_total 0" in raw
+        and b"ecommerce_compliance_audit_startup_verify_enabled 1" in raw
+        and b"ecommerce_compliance_audit_startup_verify_valid 1" in raw,
         status,
-        "auth_healthy=1 store_errors=0",
+        "auth_healthy=1 store_errors=0 audit_startup_verify=1/1",
     )
 
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
@@ -272,6 +274,28 @@ def main(argv: list[str] | None = None) -> int:
         status == 200 and body.get("code") == 0 and isinstance(verify_data, dict) and verify_data.get("valid") is True,
         status,
         f"valid={(verify_data or {}).get('valid')}",
+    )
+
+    status, _, raw = call(args.api_base, "/api/v1/audit/status", headers=auth_headers)
+    body = _json_body(raw) or {}
+    audit_status = body.get("data") if isinstance(body, dict) else None
+    add(
+        "audit_startup_verify",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(audit_status, dict)
+        and audit_status.get("startup_verify_enabled") is True
+        and audit_status.get("startup_verify_performed") is True
+        and audit_status.get("startup_verify_valid") is True
+        and audit_status.get("startup_verify_error") is None
+        and int(audit_status.get("startup_verify_checked_lines", 0)) >= 1
+        and audit_status.get("startup_verify_last_seq") is not None,
+        status,
+        f"enabled={(audit_status or {}).get('startup_verify_enabled')} "
+        f"performed={(audit_status or {}).get('startup_verify_performed')} "
+        f"valid={(audit_status or {}).get('startup_verify_valid')} "
+        f"checked_lines={(audit_status or {}).get('startup_verify_checked_lines')} "
+        f"segments={(audit_status or {}).get('startup_verify_segments')}",
     )
 
     if not args.skip_mcp:

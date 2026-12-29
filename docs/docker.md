@@ -26,8 +26,8 @@ docker info
 构建并启动（在仓库根目录）：
 
 ```bash
-docker build --target api -t ecommerce-compliance-mcp:0.10.0 .
-docker build --target mcp -t ecommerce-compliance-mcp:0.10.0-mcp .
+docker build --target api -t ecommerce-compliance-mcp:0.11.0 .
+docker build --target mcp -t ecommerce-compliance-mcp:0.11.0-mcp .
 docker compose -f docker-compose.yml -f docker-compose.wsl.yml --profile mcp up -d
 ```
 
@@ -76,7 +76,7 @@ curl -s http://127.0.0.1:8000/healthz
 预期健康检查返回：
 
 ```json
-{"status":"ok","service_version":"0.10.0","rule_version":"v1.7","update_date":"2026-12-18","groups":24,"keywords":385,"patterns":34,"audit":{"enabled":true,"configured":true,"healthy":true,"fail_closed":false},"rate_limit":{"backend":"memory","healthy":true,"store_errors":0},"auth":{"source":"env","configured":true,"enabled":true,"healthy":true,"file_configured":false,"keys":1,"active":1,"expired":0,"generation":null,"reloads":0,"reload_errors":0,"last_error":null}}
+{"status":"ok","service_version":"0.11.0","rule_version":"v1.7","update_date":"2026-12-18","groups":24,"keywords":385,"patterns":34,"audit":{"enabled":true,"configured":true,"healthy":true,"fail_closed":false},"rate_limit":{"backend":"memory","healthy":true,"store_errors":0},"auth":{"source":"env","configured":true,"enabled":true,"healthy":true,"file_configured":false,"keys":1,"active":1,"expired":0,"generation":null,"reloads":0,"reload_errors":0,"last_error":null}}
 ```
 
 外部检查点归档（v0.5.15 引入，v0.5.16 支持多副本镜像，v0.5.18 支持采集器独立见证签名，v0.5.19 支持追加式见证历史链与外部回滚锚点，v0.5.20 支持见证历史分段归档，v0.5.21 支持分段清单独立侧车签名，v0.5.22 支持外部见证锚点嵌入签名，v0.5.23 支持锚点缺失失败关闭与多锚点一致性，v0.5.24 强制 witness/历史/清单/侧车/锚点时间戳为严格 UTC ISO-8601，要求历史 `witnessed_at` 单调不减、锚点 `updated_at` 等于对应见证记录且与 `signed_at` 一致、清单侧车签名时间不早于清单更新时间、清单更新时间不早于最后封存记录，并在采集写入/锚点准备阶段拒绝时钟回滚，v0.5.25 支持 witness/清单/锚点三类签名密钥与信任列表分离，角色私钥/公钥省略时回退共享 witness 配置，显式角色信任列表不跨角色借用公钥，角色密钥轮换漏旧公钥或吊销时写入前零写入拒绝）：定期把审计链头钉在外部存储，例如
@@ -92,6 +92,7 @@ v0.6.0 2026-12-29：生产运行层硬化。新增 `app/runtime.py`（请求 ID 
 
 v0.7.0 2026-12-29：生产观测与入口加固。MCP HTTP 传输新增无鉴权 `/healthz`、`/readyz` 探针（规则/审计失败时 `degraded`/503），MCP 容器 `HEALTHCHECK` 由 TCP 探活改为 `/readyz`；`/metrics` 新增 `ecommerce_compliance_http_responses_total{status}` 按状态码响应计数；API Uvicorn 关闭默认 `Server` 头与重复访问日志（保留结构化 JSON 访问日志），API/MCP 限制并发 200、keep-alive 5s、优雅关闭 30s（MCP 可用 `SERVER_LIMIT_CONCURRENCY`、`SERVER_KEEPALIVE_TIMEOUT`、`SERVER_GRACEFUL_SHUTDOWN_TIMEOUT` 覆盖）；Caddy 入口增加 2MB 请求体上限、读头 10s / 空闲 2m 与后端连接超时；新增 GitHub Actions CI（测试、规则评测一致性、Docker 冒烟）。
 
+v0.11.0 2026-12-29：启动期审计链完整性预检。新增 `AUDIT_VERIFY_ON_START`（默认 `1`，生产必须为 `1`），API/MCP 启动前全量校验全部归档段与当前文件哈希链、锚点与锚点历史，失败抛 `AuditStartupVerificationError` 拒绝启动；`/api/v1/audit/status` 新增 `startup_verify_*` 快照字段，`/metrics` 新增 `ecommerce_compliance_audit_startup_verify_enabled` 与 `ecommerce_compliance_audit_startup_verify_valid`；开发排障可设 `0`，生产配置校验拒绝关闭。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 v0.10.0 2026-12-29：同租户多密钥重叠轮换与密钥过期。`API_KEYS` / `API_KEYS_FILE` 允许同一 `tenant` 配置多条 key（`role` 与 `rate_limit` 必须一致，共享租户限流桶，审计按 `key_id` 区分），可选 `expires_at`（严格 UTC ISO-8601）到期后该 key 自动返回 401 / code `1004`，无需再次改写文件；`/healthz` 与 MCP `/healthz` 的 `auth` 概要新增 `active`/`expired` 计数（`keys` 为加载总数），全部 key 过期时 `auth.healthy=false`、API/MCP `/readyz` 返回 503；`/metrics` 新增 `ecommerce_compliance_auth_active_keys` 与 `ecommerce_compliance_auth_expired_keys`；生产启动校验拒绝没有未过期 key 的配置。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 v0.9.0 2026-12-29：API Key 文件热重载与零停机轮换。新增 `API_KEYS_FILE`（非空 JSON 数组，完全替代 `API_KEY`/`API_KEYS`），`docker-compose.yml` 与 `docker-compose.prod.yml` 的 api/mcp 透传该变量（生产 compose 的 `API_KEY` 因此改为可选，由应用启动校验兜底）；文件按 stat 指纹检测原子替换并热加载，无需重启即可轮换/撤销密钥；文件缺失、不可读、非法 JSON、校验失败或空数组时认证失败关闭（REST 503 / code 1009，MCP HTTP 503 / JSON-RPC `-32010`，MCP 工具层 `auth store unavailable` 并审计 `code=1009`）；API/MCP `/healthz` 增加 `auth` 概要，`/readyz` 的 `checks` 增加 `auth`，`/metrics` 新增 `ecommerce_compliance_auth_*` 指标，生产启动校验拒绝不健康 API Key 存储。检测规则、REST/MCP 业务字段与审计链格式保持不变。
 
@@ -171,8 +172,8 @@ MCP 支持可选的 `X-API-Key` 鉴权、限流与统一审计：`MCP_AUTH_REQUI
 单独构建：
 
 ```bash
-docker build --target api -t ecommerce-compliance-mcp:0.10.0 .
-docker build --target mcp -t ecommerce-compliance-mcp:0.10.0-mcp .
+docker build --target api -t ecommerce-compliance-mcp:0.11.0 .
+docker build --target mcp -t ecommerce-compliance-mcp:0.11.0-mcp .
 ```
 
 ## 5. 自动冒烟测试
@@ -219,11 +220,11 @@ docker compose -f docker-compose.prod.yml ps
 
 这个文件只发布 Caddy 的 `80/443`，API 与 MCP 只在内部网络监听；Caddy 配置在 `deploy/Caddyfile.docker`，证书存在 `caddy_data` 卷。默认域名是 `api.localhost` / `mcp.localhost`，公网部署必须改成真实域名。MCP 请求需要 `Authorization: Bearer <MCP_TOKEN>`，否则 Caddy 返回 401；该头只用于网关校验，不会被 MCP 当作 `X-API-Key`。
 
-`docker-compose.prod.yml` 在 v0.6.0–v0.10.0 默认开启生产运行层：`APP_ENV=production`（启动期强校验，缺少 `API_KEY`/`API_KEYS`/`API_KEYS_FILE`、审计路径或失败关闭/轮转配置会直接拒绝启动，API Key 存储不健康同样拒绝启动）、`AUDIT_FAIL_CLOSED=1`、`AUDIT_MAX_BYTES=10485760`、`MAX_REQUEST_BYTES=1048576`、`ACCESS_LOG_ENABLED=1`、`CORS_ALLOW_ORIGINS` 默认为空、`MCP_AUTH_REQUIRED=1`、`MCP_RATE_LIMIT_PER_MINUTE=60`、`RATE_LIMIT_BACKEND=sqlite`、`RATE_LIMIT_DB_PATH=/data/rate-limit.sqlite3`、`RATE_LIMIT_BUSY_TIMEOUT_MS=5000`；API 与 MCP 容器健康检查均走 `/readyz`，规则、审计、限流或 API Key 存储退化时返回 503。SQLite 数据库落在共享 `audit_data:/data` 卷，两个容器共用同一配额窗口（另产生 `rate-limit.sqlite3-wal`/`-shm` 由 SQLite 自行管理）。`docker-compose.prod.yml` 同时把 `API_KEYS_FILE` 传给 api 与 mcp：启用文件模式时可把密钥文件放在共享 `audit_data` 卷的 `/data/api_keys.json`，在宿主机或 api 容器内用“写临时文件 → fsync → 原子 rename”替换该文件，API 与 MCP 下次请求自动热加载，无需重启即可轮换/撤销密钥；文件缺失、不可读、非法 JSON、字段校验失败或空数组时认证失败关闭（REST 503 / code 1009，MCP HTTP 503 / JSON-RPC `-32010`，工具层 `auth store unavailable`），需恢复为合法文件后自动恢复。v0.10.0 起同一租户可同时保留多条 key（策略必须一致，共享租户限流桶，审计按 `key_id` 区分），推荐用 `expires_at`（UTC ISO-8601）给旧 key 设置自动失效时间，再热替换文件移除过期条目完成轮换；全部 key 过期时 `/healthz` 的 `auth.healthy=false`、API/MCP `/readyz` 返回 503，生产启动校验会拒绝没有未过期 key 的配置。Caddy 入口在 `deploy/Caddyfile.docker` 配置请求体上限 2MB、读头超时 10s、空闲超时 2m 与后端连接超时；超过 2MB 的请求由入口直接返回 413，1–2MB 请求由应用层返回 JSON 413/1007。生产验收可执行：
+`docker-compose.prod.yml` 在 v0.6.0–v0.11.0 默认开启生产运行层：`APP_ENV=production`（启动期强校验，缺少 `API_KEY`/`API_KEYS`/`API_KEYS_FILE`、审计路径或失败关闭/轮转配置会直接拒绝启动，API Key 存储不健康同样拒绝启动）、`AUDIT_FAIL_CLOSED=1`、`AUDIT_VERIFY_ON_START=1`、`AUDIT_MAX_BYTES=10485760`、`MAX_REQUEST_BYTES=1048576`、`ACCESS_LOG_ENABLED=1`、`CORS_ALLOW_ORIGINS` 默认为空、`MCP_AUTH_REQUIRED=1`、`MCP_RATE_LIMIT_PER_MINUTE=60`、`RATE_LIMIT_BACKEND=sqlite`、`RATE_LIMIT_DB_PATH=/data/rate-limit.sqlite3`、`RATE_LIMIT_BUSY_TIMEOUT_MS=5000`；API 与 MCP 容器健康检查均走 `/readyz`，规则、审计、限流或 API Key 存储退化时返回 503。SQLite 数据库落在共享 `audit_data:/data` 卷，两个容器共用同一配额窗口（另产生 `rate-limit.sqlite3-wal`/`-shm` 由 SQLite 自行管理）。`docker-compose.prod.yml` 同时把 `API_KEYS_FILE` 传给 api 与 mcp：启用文件模式时可把密钥文件放在共享 `audit_data` 卷的 `/data/api_keys.json`，在宿主机或 api 容器内用“写临时文件 → fsync → 原子 rename”替换该文件，API 与 MCP 下次请求自动热加载，无需重启即可轮换/撤销密钥；文件缺失、不可读、非法 JSON、字段校验失败或空数组时认证失败关闭（REST 503 / code 1009，MCP HTTP 503 / JSON-RPC `-32010`，工具层 `auth store unavailable`），需恢复为合法文件后自动恢复。v0.10.0 起同一租户可同时保留多条 key（策略必须一致，共享租户限流桶，审计按 `key_id` 区分），推荐用 `expires_at`（UTC ISO-8601）给旧 key 设置自动失效时间，再热替换文件移除过期条目完成轮换；全部 key 过期时 `/healthz` 的 `auth.healthy=false`、API/MCP `/readyz` 返回 503，生产启动校验会拒绝没有未过期 key 的配置。Caddy 入口在 `deploy/Caddyfile.docker` 配置请求体上限 2MB、读头超时 10s、空闲超时 2m 与后端连接超时；超过 2MB 的请求由入口直接返回 413，1–2MB 请求由应用层返回 JSON 413/1007。生产验收可执行：
 
 ```bash
 python scripts/prod_smoke.py --api-base https://$API_DOMAIN --mcp-base https://$MCP_DOMAIN \
-  --api-key "$API_KEY" --mcp-token "$MCP_TOKEN" --expect-version 0.10.0
+  --api-key "$API_KEY" --mcp-token "$MCP_TOKEN" --expect-version 0.11.0
 python scripts/load_test.py --url https://$API_DOMAIN/api/v1/ecommerce/compliance/check \
   --api-key "$API_KEY" --concurrency 20 --requests 500 --max-p95-ms 500
 ```
@@ -236,7 +237,7 @@ API 暴露 `/metrics`，输出请求数、按状态码响应计数（`ecommerce_
 curl -H "X-API-Key: $API_KEY" http://127.0.0.1:18000/metrics
 ```
 
-设置 `API_KEY`、`API_KEYS` 或 `API_KEYS_FILE` 后该端点同样受 `X-API-Key` 保护（多租户模式仅 `admin` 可读）；生产入口可用 `https://api.localhost/metrics`（本地内部 CA 需 `-k`）。指标是单进程内存计数，重启归零，适合直接接 Prometheus 或轻量巡检脚本。v0.6.0 新增 `ecommerce_compliance_requests_in_flight` 与 `ecommerce_compliance_request_duration_seconds` 直方图（桶 0.005/0.01/0.025/0.05/0.1/0.25/0.5/1/2.5/5 秒，含 `_bucket`/`_sum`/`_count`）；v0.7.0 新增 `ecommerce_compliance_http_responses_total{status}` 按 HTTP 状态码计数；v0.8.0 新增 `ecommerce_compliance_rate_limit_backend_info{backend}`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_rejections_total` 与 `ecommerce_compliance_rate_limit_store_errors_total`；v0.9.0 新增 `ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_source_info{source}`、`ecommerce_compliance_auth_file_configured`、`ecommerce_compliance_auth_keys`、`ecommerce_compliance_auth_reloads_total`、`ecommerce_compliance_auth_reload_errors_total` 与 `ecommerce_compliance_auth_store_errors_total`；v0.10.0 新增 `ecommerce_compliance_auth_active_keys` 与 `ecommerce_compliance_auth_expired_keys`（`auth_keys` 为加载总数），并支持同租户多条 key 重叠轮换与 `expires_at` 到期自动失效（过期 key 返回 401 / code `1004`，全部 key 过期时 `auth_healthy=0`、`/readyz` 返回 503）。审计运行时状态也可通过 `GET /api/v1/audit/status`（多租户仅 admin）查看；`/healthz` 的 `audit.healthy=false`、`rate_limit.healthy=false` 或 `auth.healthy=false` 会把 `status` 标为 `degraded`，`/readyz` 返回 503，API 与 MCP 容器 HEALTHCHECK 走 `/readyz` 后会把容器标为 `unhealthy`（进程继续运行，诊断接口仍可用；修复审计路径/锚点写入、限流数据库或 API Key 文件后自动恢复）。MCP HTTP 传输也提供无鉴权 `GET /healthz` 与 `GET /readyz`（返回 `checks.rules`/`checks.audit`/`checks.rate_limit`/`checks.auth`，未就绪返回 503），供内部探针与容器健康检查使用。生产建议在 `AUDIT_HMAC_KEY`/`AUDIT_ANCHOR_PATH` 就绪后开启 `AUDIT_FAIL_CLOSED=1`，并配置 Prometheus 对 `ecommerce_compliance_audit_healthy`、`ecommerce_compliance_audit_consecutive_failures`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_store_errors_total`、`ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_reload_errors_total` 与 `ecommerce_compliance_auth_store_errors_total` 告警。
+设置 `API_KEY`、`API_KEYS` 或 `API_KEYS_FILE` 后该端点同样受 `X-API-Key` 保护（多租户模式仅 `admin` 可读）；生产入口可用 `https://api.localhost/metrics`（本地内部 CA 需 `-k`）。指标是单进程内存计数，重启归零，适合直接接 Prometheus 或轻量巡检脚本。v0.6.0 新增 `ecommerce_compliance_requests_in_flight` 与 `ecommerce_compliance_request_duration_seconds` 直方图（桶 0.005/0.01/0.025/0.05/0.1/0.25/0.5/1/2.5/5 秒，含 `_bucket`/`_sum`/`_count`）；v0.7.0 新增 `ecommerce_compliance_http_responses_total{status}` 按 HTTP 状态码计数；v0.8.0 新增 `ecommerce_compliance_rate_limit_backend_info{backend}`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_rejections_total` 与 `ecommerce_compliance_rate_limit_store_errors_total`；v0.9.0 新增 `ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_source_info{source}`、`ecommerce_compliance_auth_file_configured`、`ecommerce_compliance_auth_keys`、`ecommerce_compliance_auth_reloads_total`、`ecommerce_compliance_auth_reload_errors_total` 与 `ecommerce_compliance_auth_store_errors_total`；v0.10.0 新增 `ecommerce_compliance_auth_active_keys` 与 `ecommerce_compliance_auth_expired_keys`（`auth_keys` 为加载总数）；v0.11.0 新增 `ecommerce_compliance_audit_startup_verify_enabled` 与 `ecommerce_compliance_audit_startup_verify_valid`（启动期审计链预检开关与通过状态），并支持同租户多条 key 重叠轮换与 `expires_at` 到期自动失效（过期 key 返回 401 / code `1004`，全部 key 过期时 `auth_healthy=0`、`/readyz` 返回 503）。审计运行时状态也可通过 `GET /api/v1/audit/status`（多租户仅 admin）查看；`/healthz` 的 `audit.healthy=false`、`rate_limit.healthy=false` 或 `auth.healthy=false` 会把 `status` 标为 `degraded`，`/readyz` 返回 503，API 与 MCP 容器 HEALTHCHECK 走 `/readyz` 后会把容器标为 `unhealthy`（进程继续运行，诊断接口仍可用；修复审计路径/锚点写入、限流数据库或 API Key 文件后自动恢复）。MCP HTTP 传输也提供无鉴权 `GET /healthz` 与 `GET /readyz`（返回 `checks.rules`/`checks.audit`/`checks.rate_limit`/`checks.auth`，未就绪返回 503），供内部探针与容器健康检查使用。生产建议在 `AUDIT_HMAC_KEY`/`AUDIT_ANCHOR_PATH` 就绪后开启 `AUDIT_FAIL_CLOSED=1`，并配置 Prometheus 对 `ecommerce_compliance_audit_healthy`、`ecommerce_compliance_audit_consecutive_failures`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_store_errors_total`、`ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_reload_errors_total` 与 `ecommerce_compliance_auth_store_errors_total` 告警。
 
 ## 7. 常用运维
 

@@ -1,4 +1,4 @@
-"""v0.10.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
+"""v0.11.0 生产运行层：请求 ID、请求体限额、安全头、就绪探针、指标与生产配置校验。"""
 
 from __future__ import annotations
 
@@ -86,6 +86,7 @@ def test_readyz_and_degraded_when_audit_write_fails(
     broken_path.mkdir()
     monkeypatch.setenv("AUDIT_LOG_PATH", str(broken_path))
     monkeypatch.setenv("AUDIT_FAIL_CLOSED", "0")
+    monkeypatch.setenv("AUDIT_VERIFY_ON_START", "0")
 
     with TestClient(app) as client:
         ready = client.get("/readyz")

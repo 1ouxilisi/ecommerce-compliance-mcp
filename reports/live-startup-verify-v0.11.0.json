@@ -1,0 +1,71 @@
+{
+  "version": "0.11.0",
+  "passed": true,
+  "checks": [
+    {
+      "name": "production_stack_v0_11_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.11.0 mcp_image=ecommerce-compliance-mcp:0.11.0-mcp"
+    },
+    {
+      "name": "api_startup_status_valid_existing_history",
+      "passed": true,
+      "detail": "missing=[] enabled=True performed=True valid=True checked_lines=2806 segments=1 first=1 last=2804 err=None"
+    },
+    {
+      "name": "api_startup_snapshot_matches_verify_and_stable",
+      "passed": true,
+      "detail": "startup_checked=2806/2804 verify_checked=2807/2805 snapshot_stable=True"
+    },
+    {
+      "name": "metrics_startup_verify_gauges",
+      "passed": true,
+      "detail": "enabled=1 valid=1"
+    },
+    {
+      "name": "healthz_audit_schema_unchanged",
+      "passed": true,
+      "detail": "api_audit_keys=['configured', 'enabled', 'fail_closed', 'healthy'] mcp_audit_keys=['configured', 'enabled', 'fail_closed', 'healthy']"
+    },
+    {
+      "name": "container_logs_startup_passed",
+      "passed": true,
+      "detail": "api_passes=1 mcp_passes=1 api_started_v011=True"
+    },
+    {
+      "name": "tampered_copy_created",
+      "passed": true,
+      "detail": "line=2807"
+    },
+    {
+      "name": "tampered_copy_api_refuses_start",
+      "passed": true,
+      "detail": "exit=3 err=audit startup verification failed: tampered.jsonl:2807 entry_hash mismatch (invalid_entries=1, checked_lines=2807)"
+    },
+    {
+      "name": "tampered_copy_mcp_refuses_start",
+      "passed": true,
+      "detail": "exit=1 err=audit startup verification failed: tampered.jsonl:2807 entry_hash mismatch (invalid_entries=1, checked_lines=2807)"
+    },
+    {
+      "name": "wrong_hmac_key_refuses_start",
+      "passed": true,
+      "detail": "exit=3 err=audit startup verification failed: audit.jsonl:3 entry_hash mismatch; audit.jsonl:4 entry_hash mismatch; audit.jsonl:5 entry_hash mismatch; ... 17 more error(s) (invalid_entries=2805, checked_lines=2807)"
+    },
+    {
+      "name": "production_rejects_disabled_verify_api",
+      "passed": true,
+      "detail": "exit=3 err=invalid production configuration: AUDIT_VERIFY_ON_START must be 1"
+    },
+    {
+      "name": "production_rejects_disabled_verify_mcp",
+      "passed": true,
+      "detail": "exit=1 err=invalid production MCP configuration: AUDIT_VERIFY_ON_START must be 1"
+    },
+    {
+      "name": "real_audit_log_untouched_and_temp_cleaned",
+      "passed": true,
+      "detail": "sha256_prefix=b5bba2eb4635991e tampered_removed=True"
+    }
+  ]
+}
