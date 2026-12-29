@@ -20,7 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
 from .audit import AuditLog, hash_texts, sanitize_request_id, utc_now
-from .auth import ApiKeyStore
+from .auth import ApiKeyStore, AuthStoreError
 from .engine import ComplianceEngine, load_rules
 from .ratelimit import (
     RateLimiterPool,
@@ -111,8 +111,11 @@ def _validate_production_config() -> None:
     if app_env not in ("production", "prod"):
         return
     errors: list[str] = []
-    if not _get_store().enabled:
-        errors.append("API_KEY or API_KEYS is required")
+    key_store = _get_store()
+    if not key_store.enabled:
+        errors.append("API_KEY, API_KEYS or API_KEYS_FILE is required")
+    elif not bool(key_store.health().get("healthy", True)):
+        errors.append("API key store is unhealthy")
     if not _env_bool("MCP_AUTH_REQUIRED", False):
         errors.append("MCP_AUTH_REQUIRED must be 1")
     audit = _get_audit()
@@ -270,8 +273,6 @@ def _begin_call(
     required = _env_bool("MCP_AUTH_REQUIRED", False)
     presented = headers.get("x-api-key", "").strip()
     entry = None
-    if presented and store.enabled:
-        entry = store.authenticate(presented)
 
     def anonymous_context() -> _McpCallContext:
         return _McpCallContext(
@@ -287,6 +288,16 @@ def _begin_call(
             client_ip=client_ip,
             transport=transport,
         )
+
+    try:
+        store.ensure_available()
+        if presented and store.enabled:
+            entry = store.authenticate(presented)
+    except AuthStoreError:
+        logger.error("mcp api key store unavailable")
+        ctx = anonymous_context()
+        _record_audit(ctx, code=1009, status=503, error="auth store unavailable")
+        raise RuntimeError("auth store unavailable") from None
 
     if presented and store.enabled and entry is None:
         ctx = anonymous_context()
@@ -484,8 +495,10 @@ async def _send_json_response(send: Send, status: int, payload: dict[str, Any]) 
     await send({"type": "http.response.body", "body": body})
 
 
-def _mcp_probe_payload() -> tuple[dict[str, str], dict[str, Any], dict[str, Any]]:
-    checks = {"rules": "ok", "audit": "ok", "rate_limit": "ok"}
+def _mcp_probe_payload() -> tuple[
+    dict[str, str], dict[str, Any], dict[str, Any], dict[str, Any]
+]:
+    checks = {"rules": "ok", "audit": "ok", "rate_limit": "ok", "auth": "ok"}
     try:
         get_engine()
     except Exception as exc:  # noqa: BLE001 - 探针只暴露状态，不泄露内部异常细节
@@ -515,12 +528,30 @@ def _mcp_probe_payload() -> tuple[dict[str, str], dict[str, Any], dict[str, Any]
         logger.warning("mcp readiness probe: rate limit unavailable (%s)", type(exc).__name__)
     if not bool(rate_limit_health.get("healthy", True)):
         checks["rate_limit"] = "failed"
+    auth_health: dict[str, Any] = {
+        "source": "unavailable",
+        "configured": False,
+        "enabled": False,
+        "healthy": False,
+        "file_configured": False,
+        "keys": 0,
+        "generation": None,
+        "reloads": 0,
+        "reload_errors": 0,
+        "last_error": "API key store unavailable",
+    }
+    try:
+        auth_health = dict(_get_store().health())
+    except Exception as exc:  # noqa: BLE001 - 探针失败只标记 not_ready
+        logger.warning("mcp readiness probe: auth unavailable (%s)", type(exc).__name__)
+    if not bool(auth_health.get("healthy", True)):
+        checks["auth"] = "failed"
     return checks, {
         "enabled": bool(audit_health.get("enabled")),
         "configured": bool(audit_health.get("configured")),
         "healthy": bool(audit_health.get("healthy")),
         "fail_closed": bool(audit_health.get("fail_closed")),
-    }, rate_limit_health
+    }, rate_limit_health, auth_health
 
 
 class _McpHttpAuthMiddleware:
@@ -536,7 +567,7 @@ class _McpHttpAuthMiddleware:
         path = str(scope.get("path", ""))
         method = str(scope.get("method", "GET")).upper()
         if method == "GET" and path in ("/healthz", "/readyz"):
-            checks, audit_summary, rate_limit_summary = _mcp_probe_payload()
+            checks, audit_summary, rate_limit_summary, auth_summary = _mcp_probe_payload()
             ready = all(value == "ok" for value in checks.values())
             if path == "/healthz":
                 await _send_json_response(
@@ -549,6 +580,7 @@ class _McpHttpAuthMiddleware:
                         "checks": checks,
                         "audit": audit_summary,
                         "rate_limit": rate_limit_summary,
+                        "auth": auth_summary,
                     },
                 )
             else:
@@ -573,7 +605,21 @@ class _McpHttpAuthMiddleware:
         presented = headers.get(b"x-api-key", "").strip()
         store = _get_store()
         required = _env_bool("MCP_AUTH_REQUIRED", False)
-        entry = store.authenticate(presented) if store.enabled and presented else None
+        try:
+            store.ensure_available()
+            entry = store.authenticate(presented) if store.enabled and presented else None
+        except AuthStoreError:
+            logger.error("mcp api key store unavailable")
+            await _send_json_response(
+                send,
+                503,
+                {
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32010, "message": "auth store unavailable"},
+                    "id": None,
+                },
+            )
+            return
         unauthorized = (presented and store.enabled and entry is None) or (
             required and entry is None
         )

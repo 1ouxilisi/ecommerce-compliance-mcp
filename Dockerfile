@@ -3,7 +3,7 @@
 ARG PYTHON_VERSION=3.12
 FROM python:${PYTHON_VERSION}-slim AS base
 
-ARG APP_VERSION=0.8.0
+ARG APP_VERSION=0.9.0
 LABEL org.opencontainers.image.title="ecommerce-compliance-mcp" \
       org.opencontainers.image.description="电商直播话术合规校验 REST API 与 MCP 服务" \
       org.opencontainers.image.version="${APP_VERSION}" \

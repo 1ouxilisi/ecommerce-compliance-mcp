@@ -1,6 +1,6 @@
 # 生产入口：Caddy 终结 TLS，API 与 MCP 只在内部网络监听，不发布宿主端口。
 # 用法：
-#   cp .env.example .env   # 填 API_KEY、API_DOMAIN、MCP_DOMAIN
+#   cp .env.example .env   # 填 API_KEY（或 API_KEYS_FILE）、API_DOMAIN、MCP_DOMAIN
 #   docker compose -f docker-compose.prod.yml up -d --build
 name: ecommerce-compliance-mcp-prod
 
@@ -10,8 +10,8 @@ services:
       context: .
       target: api
       args:
-        APP_VERSION: "0.8.0"
-    image: ecommerce-compliance-mcp:0.8.0
+        APP_VERSION: "0.9.0"
+    image: ecommerce-compliance-mcp:0.9.0
     environment:
       APP_ENV: "production"
       RULES_PATH: /app/rules/ecommerce_rules.json
@@ -26,8 +26,9 @@ services:
       RATE_LIMIT_DB_PATH: "${RATE_LIMIT_DB_PATH:-/data/rate-limit.sqlite3}"
       RATE_LIMIT_BUSY_TIMEOUT_MS: "${RATE_LIMIT_BUSY_TIMEOUT_MS:-5000}"
       DOCS_ENABLED: "0"
-      API_KEY: "${API_KEY:?API_KEY is required}"
+      API_KEY: "${API_KEY:-}"
       API_KEYS: "${API_KEYS:-}"
+      API_KEYS_FILE: "${API_KEYS_FILE:-}"
       AUDIT_LOG_PATH: "${AUDIT_LOG_PATH:-/data/audit.jsonl}"
       AUDIT_HMAC_KEY: "${AUDIT_HMAC_KEY:-}"
       AUDIT_MAX_BYTES: "${AUDIT_MAX_BYTES:-10485760}"
@@ -66,8 +67,8 @@ services:
       context: .
       target: mcp
       args:
-        APP_VERSION: "0.8.0"
-    image: ecommerce-compliance-mcp:0.8.0-mcp
+        APP_VERSION: "0.9.0"
+    image: ecommerce-compliance-mcp:0.9.0-mcp
     environment:
       APP_ENV: "production"
       RULES_PATH: /app/rules/ecommerce_rules.json
@@ -81,8 +82,9 @@ services:
       RATE_LIMIT_BACKEND: "${RATE_LIMIT_BACKEND:-sqlite}"
       RATE_LIMIT_DB_PATH: "${RATE_LIMIT_DB_PATH:-/data/rate-limit.sqlite3}"
       RATE_LIMIT_BUSY_TIMEOUT_MS: "${RATE_LIMIT_BUSY_TIMEOUT_MS:-5000}"
-      API_KEY: "${API_KEY:?API_KEY is required}"
+      API_KEY: "${API_KEY:-}"
       API_KEYS: "${API_KEYS:-}"
+      API_KEYS_FILE: "${API_KEYS_FILE:-}"
       AUDIT_LOG_PATH: "${AUDIT_LOG_PATH:-/data/audit.jsonl}"
       AUDIT_HMAC_KEY: "${AUDIT_HMAC_KEY:-}"
       AUDIT_MAX_BYTES: "${AUDIT_MAX_BYTES:-10485760}"

@@ -18,7 +18,7 @@ from starlette.background import BackgroundTask
 
 from . import __version__
 from .audit import AuditExportStreamError, AuditLog, hash_texts, sanitize_request_id, utc_now
-from .auth import ApiKeyStore
+from .auth import ApiKeyStore, AuthStoreError
 from .engine import ComplianceEngine, load_rules
 from .metrics import DURATION_BUCKETS, Metrics
 from .ratelimit import RateLimiterPool, RateLimitStoreError, create_rate_limiter_pool
@@ -56,6 +56,41 @@ def _rate_limit_health(state: Any) -> dict[str, Any]:
         "backend": str(getattr(pool, "backend", "unknown")),
         "healthy": True,
         "store_errors": 0,
+    }
+
+
+def _auth_health(state: Any) -> dict[str, Any]:
+    store = getattr(state, "key_store", None)
+    if store is None:
+        return {
+            "source": "none",
+            "configured": False,
+            "enabled": False,
+            "healthy": True,
+            "file_configured": False,
+            "keys": 0,
+            "generation": None,
+            "reloads": 0,
+            "reload_errors": 0,
+            "last_error": None,
+        }
+    health_fn = getattr(store, "health", None)
+    if callable(health_fn):
+        result = health_fn()
+        if isinstance(result, dict):
+            return result
+    enabled = bool(getattr(store, "enabled", False))
+    return {
+        "source": "env" if enabled else "none",
+        "configured": enabled,
+        "enabled": enabled,
+        "healthy": True,
+        "file_configured": False,
+        "keys": 0,
+        "generation": None,
+        "reloads": 0,
+        "reload_errors": 0,
+        "last_error": None,
     }
 
 
@@ -98,16 +133,20 @@ async def lifespan(app: FastAPI):
             message = "invalid production configuration: " + "; ".join(config_errors)
             logger.error(message)
             raise RuntimeError(message)
+    auth_health = app.state.key_store.health()
     logger.info(
         "service started: version=%s app_env=%s rules=%s groups=%d keywords=%d "
-        "auth_enabled=%s audit_enabled=%s audit_fail_closed=%s docs_enabled=%s "
-        "max_request_bytes=%d cors_origins=%d rate_limit_backend=%s",
+        "auth_enabled=%s auth_source=%s auth_keys=%d audit_enabled=%s "
+        "audit_fail_closed=%s docs_enabled=%s max_request_bytes=%d "
+        "cors_origins=%d rate_limit_backend=%s",
         __version__,
         app.state.app_env,
         ruleset.version,
         len(ruleset.groups),
         ruleset.keyword_count,
         app.state.key_store.enabled,
+        auth_health.get("source", "unknown"),
+        int(auth_health.get("keys", 0)),
         app.state.audit.enabled,
         app.state.audit.fail_closed,
         app.state.docs_enabled,
@@ -149,11 +188,20 @@ async def access_guard(request: Request, call_next):
     path = request.url.path
     entry = None
     store: ApiKeyStore | None = getattr(request.app.state, "key_store", None)
+    metrics: Metrics | None = getattr(request.app.state, "metrics", None)
 
-    if store is not None and store.enabled and (path.startswith("/api/") or path == "/metrics"):
-        entry = store.authenticate(request.headers.get("x-api-key"))
-        if entry is None:
-            return error_response(1004, "unauthorized", status_code=401)
+    if store is not None and (path.startswith("/api/") or path == "/metrics"):
+        try:
+            store.ensure_available()
+            if store.enabled:
+                entry = store.authenticate(request.headers.get("x-api-key"))
+                if entry is None:
+                    return error_response(1004, "unauthorized", status_code=401)
+        except AuthStoreError:
+            logger.error("api key store unavailable")
+            if metrics is not None:
+                metrics.record_auth_store_error()
+            return error_response(1009, "auth store unavailable", status_code=503)
     request.state.api_key = entry
 
     # 多租户模式下，全局运行指标仅 admin 可读；未启用鉴权时保持开放。
@@ -171,7 +219,6 @@ async def access_guard(request: Request, call_next):
                 client_host = request.client.host if request.client else "unknown"
                 scope_key = f"ip:{client_host}"
                 override = None
-            metrics: Metrics | None = getattr(request.app.state, "metrics", None)
             try:
                 allowed, retry_after = pool.hit(scope_key, override)
             except RateLimitStoreError:
@@ -246,19 +293,25 @@ async def healthz(request: Request) -> dict[str, Any]:
         "fail_closed": False,
     }
     rate_limit_health = _rate_limit_health(request.app.state)
-    healthy = bool(audit_health["healthy"]) and bool(rate_limit_health.get("healthy", True))
+    auth_health = _auth_health(request.app.state)
+    healthy = (
+        bool(audit_health["healthy"])
+        and bool(rate_limit_health.get("healthy", True))
+        and bool(auth_health.get("healthy", True))
+    )
     return {
         "status": "ok" if healthy else "degraded",
         "service_version": __version__,
         **ruleset.metadata(),
         "audit": audit_health,
         "rate_limit": rate_limit_health,
+        "auth": auth_health,
     }
 
 
 @app.get("/readyz")
 async def readyz(request: Request) -> Any:
-    """就绪探针：规则引擎、审计运行时与限流存储均健康时返回 200，否则返回 503。"""
+    """就绪探针：规则引擎、审计运行时、限流存储与 API Key 存储均健康时返回 200，否则返回 503。"""
     engine = getattr(request.app.state, "engine", None)
     audit: AuditLog | None = getattr(request.app.state, "audit", None)
     audit_health = audit.health() if audit is not None else {
@@ -268,10 +321,12 @@ async def readyz(request: Request) -> Any:
         "fail_closed": False,
     }
     rate_limit_health = _rate_limit_health(request.app.state)
+    auth_health = _auth_health(request.app.state)
     checks = {
         "rules": "ok" if engine is not None else "failed",
         "audit": "ok" if bool(audit_health.get("healthy")) else "failed",
         "rate_limit": "ok" if bool(rate_limit_health.get("healthy", True)) else "failed",
+        "auth": "ok" if bool(auth_health.get("healthy", True)) else "failed",
     }
     ready = all(value == "ok" for value in checks.values())
     body = {
@@ -308,6 +363,7 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "consecutive_failures": 0,
     }
     rate_limit_status = _rate_limit_health(request.app.state)
+    auth_status = _auth_health(request.app.state)
     lines = [
         "# HELP ecommerce_compliance_http_requests_total Total HTTP requests.",
         "# TYPE ecommerce_compliance_http_requests_total counter",
@@ -406,6 +462,27 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_rate_limit_store_errors_total Rate limit store errors (requests failed closed with 503).",
         "# TYPE ecommerce_compliance_rate_limit_store_errors_total counter",
         f"ecommerce_compliance_rate_limit_store_errors_total {int(snapshot['rate_limit_store_errors_total'])}",
+        "# HELP ecommerce_compliance_auth_healthy Whether the API key store is healthy.",
+        "# TYPE ecommerce_compliance_auth_healthy gauge",
+        f"ecommerce_compliance_auth_healthy {int(bool(auth_status.get('healthy', True)))}",
+        "# HELP ecommerce_compliance_auth_source_info Configured API key source.",
+        "# TYPE ecommerce_compliance_auth_source_info gauge",
+        f'ecommerce_compliance_auth_source_info{{source="{auth_status.get("source", "none")}"}} 1',
+        "# HELP ecommerce_compliance_auth_file_configured Whether API_KEYS_FILE hot reload is configured.",
+        "# TYPE ecommerce_compliance_auth_file_configured gauge",
+        f"ecommerce_compliance_auth_file_configured {int(bool(auth_status.get('file_configured', False)))}",
+        "# HELP ecommerce_compliance_auth_keys Number of active API keys in the store.",
+        "# TYPE ecommerce_compliance_auth_keys gauge",
+        f"ecommerce_compliance_auth_keys {int(auth_status.get('keys', 0))}",
+        "# HELP ecommerce_compliance_auth_reloads_total Successful API key file reloads in this process.",
+        "# TYPE ecommerce_compliance_auth_reloads_total counter",
+        f"ecommerce_compliance_auth_reloads_total {int(auth_status.get('reloads', 0))}",
+        "# HELP ecommerce_compliance_auth_reload_errors_total Failed API key file reloads in this process.",
+        "# TYPE ecommerce_compliance_auth_reload_errors_total counter",
+        f"ecommerce_compliance_auth_reload_errors_total {int(auth_status.get('reload_errors', 0))}",
+        "# HELP ecommerce_compliance_auth_store_errors_total Requests failed closed with HTTP 503 because the API key store was unavailable.",
+        "# TYPE ecommerce_compliance_auth_store_errors_total counter",
+        f"ecommerce_compliance_auth_store_errors_total {int(snapshot['auth_store_errors_total'])}",
     ]
     return PlainTextResponse("\n".join(lines) + "\n")
 

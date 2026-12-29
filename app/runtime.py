@@ -93,7 +93,13 @@ def production_config_errors(state: Any, *, cors_origins: list[str]) -> list[str
 
     key_store = getattr(state, "key_store", None)
     if key_store is None or not getattr(key_store, "enabled", False):
-        errors.append("API_KEY or API_KEYS is required")
+        errors.append("API_KEY, API_KEYS or API_KEYS_FILE is required")
+    else:
+        health_fn = getattr(key_store, "health", None)
+        if callable(health_fn):
+            key_store_health = health_fn()
+            if not bool(key_store_health.get("healthy", True)):
+                errors.append("API key store is unhealthy")
 
     if getattr(state, "docs_enabled", False):
         errors.append("DOCS_ENABLED must be 0")

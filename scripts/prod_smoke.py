@@ -157,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     health = _json_body(raw) or {}
     audit = health.get("audit") if isinstance(health, dict) else None
     rate_limit = health.get("rate_limit") if isinstance(health, dict) else None
+    auth = health.get("auth") if isinstance(health, dict) else None
     add(
         "healthz",
         status == 200
@@ -167,10 +168,15 @@ def main(argv: list[str] | None = None) -> int:
         and audit.get("fail_closed") is True
         and isinstance(rate_limit, dict)
         and rate_limit.get("healthy") is True
-        and rate_limit.get("backend") == "sqlite",
+        and rate_limit.get("backend") == "sqlite"
+        and isinstance(auth, dict)
+        and auth.get("healthy") is True
+        and auth.get("source") in ("env", "file")
+        and int(auth.get("keys", 0)) >= 1,
         status,
         f"version={health.get('service_version')} audit_healthy={(audit or {}).get('healthy')} "
-        f"rate_limit_backend={(rate_limit or {}).get('backend')} rate_limit_healthy={(rate_limit or {}).get('healthy')}",
+        f"rate_limit_backend={(rate_limit or {}).get('backend')} rate_limit_healthy={(rate_limit or {}).get('healthy')} "
+        f"auth_source={(auth or {}).get('source')} auth_healthy={(auth or {}).get('healthy')}",
     )
 
     status, _, raw = call(args.api_base, "/readyz")
@@ -179,7 +185,12 @@ def main(argv: list[str] | None = None) -> int:
         "readyz",
         status == 200
         and ready.get("status") == "ready"
-        and ready.get("checks") == {"rules": "ok", "audit": "ok", "rate_limit": "ok"},
+        and ready.get("checks") == {
+            "rules": "ok",
+            "audit": "ok",
+            "rate_limit": "ok",
+            "auth": "ok",
+        },
         status,
         json.dumps(ready.get("checks") if isinstance(ready, dict) else None, ensure_ascii=False),
     )
@@ -234,6 +245,17 @@ def main(argv: list[str] | None = None) -> int:
         status,
         "backend=sqlite healthy=1 store_errors=0",
     )
+    add(
+        "metrics_auth",
+        status == 200
+        and b"ecommerce_compliance_auth_healthy 1" in raw
+        and b"ecommerce_compliance_auth_file_configured" in raw
+        and b"ecommerce_compliance_auth_reloads_total" in raw
+        and b"ecommerce_compliance_auth_reload_errors_total" in raw
+        and b"ecommerce_compliance_auth_store_errors_total 0" in raw,
+        status,
+        "auth_healthy=1 store_errors=0",
+    )
 
     status, _, raw = call(args.api_base, "/api/v1/audit/verify", headers=auth_headers)
     body = _json_body(raw) or {}
@@ -251,18 +273,28 @@ def main(argv: list[str] | None = None) -> int:
         mcp_health = _json_body(raw) or {}
         mcp_checks = mcp_health.get("checks") if isinstance(mcp_health, dict) else None
         mcp_rate_limit = mcp_health.get("rate_limit") if isinstance(mcp_health, dict) else None
+        mcp_auth = mcp_health.get("auth") if isinstance(mcp_health, dict) else None
         add(
             "mcp_healthz",
             status == 200
             and mcp_health.get("status") == "ok"
             and mcp_health.get("service_version") == args.expect_version
-            and mcp_checks == {"rules": "ok", "audit": "ok", "rate_limit": "ok"}
+            and mcp_checks == {
+                "rules": "ok",
+                "audit": "ok",
+                "rate_limit": "ok",
+                "auth": "ok",
+            }
             and isinstance(mcp_rate_limit, dict)
             and mcp_rate_limit.get("healthy") is True
-            and mcp_rate_limit.get("backend") == "sqlite",
+            and mcp_rate_limit.get("backend") == "sqlite"
+            and isinstance(mcp_auth, dict)
+            and mcp_auth.get("healthy") is True
+            and mcp_auth.get("source") in ("env", "file"),
             status,
             f"version={mcp_health.get('service_version')} checks={json.dumps(mcp_checks, ensure_ascii=False)} "
-            f"rate_limit_backend={(mcp_rate_limit or {}).get('backend')}",
+            f"rate_limit_backend={(mcp_rate_limit or {}).get('backend')} "
+            f"auth_source={(mcp_auth or {}).get('source')}",
         )
         status, _, raw = call(args.mcp_base, "/readyz", headers=mcp_gateway_headers)
         mcp_ready = _json_body(raw) or {}
@@ -271,7 +303,12 @@ def main(argv: list[str] | None = None) -> int:
             "mcp_readyz",
             status == 200
             and mcp_ready.get("status") == "ready"
-            and mcp_ready_checks == {"rules": "ok", "audit": "ok", "rate_limit": "ok"},
+            and mcp_ready_checks == {
+                "rules": "ok",
+                "audit": "ok",
+                "rate_limit": "ok",
+                "auth": "ok",
+            },
             status,
             json.dumps(mcp_ready_checks, ensure_ascii=False),
         )

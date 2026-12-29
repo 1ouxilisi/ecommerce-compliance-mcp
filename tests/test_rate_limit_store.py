@@ -1,4 +1,4 @@
-"""v0.8.0 SQLite 共享限流：跨实例持久、并发原子性、失败关闭与可观测性。"""
+"""v0.9.0 SQLite 共享限流：跨实例持久、并发原子性、失败关闭与可观测性。"""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ def _clean_rate_limit_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MCP_AUTH_REQUIRED",
         "API_KEY",
         "API_KEYS",
+        "API_KEYS_FILE",
         "APP_ENV",
         "AUDIT_LOG_PATH",
         "AUDIT_FAIL_CLOSED",
@@ -211,6 +212,7 @@ def test_api_sqlite_rate_limit_persists_and_exposes_metrics(
             "rules": "ok",
             "audit": "ok",
             "rate_limit": "ok",
+            "auth": "ok",
         }
         metrics = client.get("/metrics").text
         assert 'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in metrics
@@ -292,10 +294,14 @@ def test_mcp_probe_reports_rate_limit_failure(monkeypatch: pytest.MonkeyPatch) -
         ),
     )
     try:
-        checks, audit_summary, rate_limit_summary = mcp_server._mcp_probe_payload()
+        checks, audit_summary, rate_limit_summary, auth_summary = (
+            mcp_server._mcp_probe_payload()
+        )
         assert checks["rate_limit"] == "failed"
+        assert checks["auth"] == "ok"
         assert audit_summary["healthy"] is True
         assert rate_limit_summary["healthy"] is False
+        assert auth_summary["healthy"] is True
     finally:
         mcp_server._reset_runtime_state()
 
