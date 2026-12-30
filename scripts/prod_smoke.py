@@ -529,6 +529,10 @@ def main(argv: list[str] | None = None) -> int:
         and manual_status.get("auto_retention_control_witness_sequence") == 0
         and manual_status.get("auto_retention_control_witness_hash") is None
         and manual_status.get("auto_retention_control_witness_entries") == 0
+        and manual_status.get("auto_retention_control_witness_pin_configured") is False
+        and manual_status.get("auto_retention_control_witness_pin_sequence") == 0
+        and manual_status.get("auto_retention_control_witness_pin_hash") is None
+        and manual_status.get("auto_retention_control_witness_pin_entries") == 0
         and manual_status.get("auto_retention_lock_timeouts") == 0
         and manual_status.get("auto_retention_last_lock_wait_seconds") is None
         and manual_status.get("auto_retention_last_crypto_lock_wait_seconds") is None
@@ -625,6 +629,9 @@ def main(argv: list[str] | None = None) -> int:
         and "ecommerce_compliance_audit_auto_retention_control_witness_configured 1" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_control_witness_sequence 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_control_witness_entries 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_control_witness_pin_configured 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_control_witness_pin_sequence 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_control_witness_pin_entries 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_lock_timeouts_total 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds 0.000000" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_last_crypto_lock_wait_seconds 0.000000" in metrics_text

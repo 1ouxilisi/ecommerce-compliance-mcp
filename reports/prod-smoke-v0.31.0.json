@@ -1,0 +1,194 @@
+{
+  "api_base": "https://api.localhost",
+  "mcp_base": "https://mcp.localhost",
+  "expect_version": "0.31.0",
+  "passed": true,
+  "checks": [
+    {
+      "name": "healthz",
+      "passed": true,
+      "http_status": 200,
+      "detail": "version=0.31.0 audit_healthy=True rate_limit_backend=sqlite rate_limit_healthy=True auth_source=env auth_healthy=True auth_keys=1 auth_active=1 auth_expired=0"
+    },
+    {
+      "name": "readyz",
+      "passed": true,
+      "http_status": 200,
+      "detail": "{\"rules\": \"ok\", \"audit\": \"ok\", \"rate_limit\": \"ok\", \"auth\": \"ok\"}"
+    },
+    {
+      "name": "docs_disabled",
+      "passed": true,
+      "http_status": 404,
+      "detail": "DOCS_ENABLED=0"
+    },
+    {
+      "name": "check_requires_api_key",
+      "passed": true,
+      "http_status": 401,
+      "detail": "code=1004"
+    },
+    {
+      "name": "check_authenticated",
+      "passed": true,
+      "http_status": 200,
+      "detail": "risk=high request_id_header=True"
+    },
+    {
+      "name": "metrics_requires_api_key",
+      "passed": true,
+      "http_status": 401,
+      "detail": ""
+    },
+    {
+      "name": "metrics_authenticated",
+      "passed": true,
+      "http_status": 200,
+      "detail": ""
+    },
+    {
+      "name": "metrics_rate_limit",
+      "passed": true,
+      "http_status": 200,
+      "detail": "backend=sqlite healthy=1 store_errors=0"
+    },
+    {
+      "name": "metrics_auth",
+      "passed": true,
+      "http_status": 200,
+      "detail": "auth_healthy=1 store_errors=0 audit_startup_verify=1/1"
+    },
+    {
+      "name": "metrics_audit_disk_guard",
+      "passed": true,
+      "http_status": 200,
+      "detail": "disk_free_bytes/metrics present disk_low=0"
+    },
+    {
+      "name": "metrics_audit_fsync",
+      "passed": true,
+      "http_status": 200,
+      "detail": "audit_fsync_enabled=1"
+    },
+    {
+      "name": "metrics_audit_dir_fsync",
+      "passed": true,
+      "http_status": 200,
+      "detail": "audit_dir_fsync_enabled=1"
+    },
+    {
+      "name": "metrics_audit_retention",
+      "passed": true,
+      "http_status": 200,
+      "detail": "audit_retention_segments=0 max_bytes=0 max_age=0 over_budget=0 over_age=0 startup_checked=1 pruned_total=0"
+    },
+    {
+      "name": "audit_chain_verify",
+      "passed": true,
+      "http_status": 200,
+      "detail": "valid=True"
+    },
+    {
+      "name": "audit_startup_verify",
+      "passed": true,
+      "http_status": 200,
+      "detail": "enabled=True performed=True valid=True checked_lines=13837 segments=1"
+    },
+    {
+      "name": "audit_disk_guard",
+      "passed": true,
+      "http_status": 200,
+      "detail": "min_free_bytes=67108864 disk_free_bytes=862109966336 disk_low=False startup_disk_checked=True startup_disk_low=False"
+    },
+    {
+      "name": "audit_fsync_guard",
+      "passed": true,
+      "http_status": 200,
+      "detail": "fsync_enabled=True"
+    },
+    {
+      "name": "audit_dir_fsync_guard",
+      "passed": true,
+      "http_status": 200,
+      "detail": "dir_fsync_enabled=True"
+    },
+    {
+      "name": "audit_retention_guard",
+      "passed": true,
+      "http_status": 200,
+      "detail": "retention_segments=0 retention_max_bytes=0 retention_max_age_seconds=0 retention_over_age=False startup_retention_checked=True retention_retained_bytes=0 retention_over_budget=False retention_manifest_exists=False retention_pruned_segments="
+    },
+    {
+      "name": "audit_retention_plan",
+      "passed": true,
+      "http_status": 200,
+      "detail": "available=True policy_segments=1 keep=[] prune=[]"
+    },
+    {
+      "name": "audit_retention_reconcile",
+      "passed": true,
+      "http_status": 200,
+      "detail": "available=True changed=False pruned=0 reason=ok"
+    },
+    {
+      "name": "audit_manual_retention_status",
+      "passed": true,
+      "http_status": 200,
+      "detail": "checked=True pruned=0 manifest_updated=False error=None"
+    },
+    {
+      "name": "audit_auto_retention_status",
+      "passed": true,
+      "http_status": 200,
+      "detail": "enabled=False interval=0 running=False paused=False runs=0"
+    },
+    {
+      "name": "audit_auto_retention_control_conflict",
+      "passed": true,
+      "http_status": 409,
+      "detail": "pause_code=1011 resume_code=1011 msg=automatic retention scheduler not enabled"
+    },
+    {
+      "name": "metrics_audit_manual_retention",
+      "passed": true,
+      "http_status": 200,
+      "detail": "checked=1 pruned_segments=0 pruned_bytes=0 manifest_updated=0"
+    },
+    {
+      "name": "metrics_audit_auto_retention",
+      "passed": true,
+      "http_status": 200,
+      "detail": "enabled=0 interval=0 running=0 runs=0 failures=0"
+    },
+    {
+      "name": "mcp_healthz",
+      "passed": true,
+      "http_status": 200,
+      "detail": "version=0.31.0 checks={\"rules\": \"ok\", \"audit\": \"ok\", \"rate_limit\": \"ok\", \"auth\": \"ok\"} rate_limit_backend=sqlite auth_source=env"
+    },
+    {
+      "name": "mcp_readyz",
+      "passed": true,
+      "http_status": 200,
+      "detail": "{\"rules\": \"ok\", \"audit\": \"ok\", \"rate_limit\": \"ok\", \"auth\": \"ok\"}"
+    },
+    {
+      "name": "mcp_requires_bearer",
+      "passed": true,
+      "http_status": 401,
+      "detail": ""
+    },
+    {
+      "name": "mcp_requires_api_key",
+      "passed": true,
+      "http_status": 401,
+      "detail": "code=-32001"
+    },
+    {
+      "name": "mcp_initialize",
+      "passed": true,
+      "http_status": 200,
+      "detail": "bytes=743"
+    }
+  ]
+}
