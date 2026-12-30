@@ -1,0 +1,25 @@
+{
+  "url": "https://api.localhost/api/v1/ecommerce/compliance/check",
+  "requests": 500,
+  "concurrency": 20,
+  "duration_seconds": 6.1788,
+  "requests_per_second": 80.92,
+  "success": 500,
+  "failures": 0,
+  "error_rate": 0.0,
+  "status_counts": {
+    "200": 500
+  },
+  "latency_ms": {
+    "p50": 209.461,
+    "p95": 275.019,
+    "p99": 323.988,
+    "max": 430.66,
+    "avg": 210.39
+  },
+  "thresholds": {
+    "max_error_rate": 0.01,
+    "max_p95_ms": 500.0
+  },
+  "passed": true
+}

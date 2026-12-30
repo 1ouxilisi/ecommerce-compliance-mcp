@@ -603,6 +603,7 @@ class AuditLog:
         retention_auto_history_size: int | None = None,
         retention_auto_control_path: str | None = None,
         retention_auto_control_anchor_path: str | None = None,
+        retention_auto_control_witness_path: str | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -699,6 +700,19 @@ class AuditLog:
             else None
         )
         self.auto_retention_control_anchor_error: str | None = None
+        if retention_auto_control_witness_path is None:
+            retention_auto_control_witness_path = os.getenv(
+                "AUDIT_RETENTION_AUTO_CONTROL_WITNESS_PATH", ""
+            )
+        raw_control_witness_path = str(
+            retention_auto_control_witness_path or ""
+        ).strip()
+        self.auto_retention_control_witness_path: Path | None = (
+            Path(raw_control_witness_path).expanduser()
+            if raw_control_witness_path
+            else None
+        )
+        self.auto_retention_control_witness_error: str | None = None
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
         self.retention_error: str | None = None
@@ -782,6 +796,9 @@ class AuditLog:
         self._auto_retention_control_anchor_sequence = 0
         self._auto_retention_control_anchor_hash: str | None = None
         self._auto_retention_control_anchor_entries = 0
+        self._auto_retention_control_witness_sequence = 0
+        self._auto_retention_control_witness_hash: str | None = None
+        self._auto_retention_control_witness_entries = 0
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -805,6 +822,7 @@ class AuditLog:
                 ("audit anchor path", self.anchor_path),
                 ("audit anchor history path", self.anchor_history_path),
                 ("control state anchor path", self.auto_retention_control_anchor_path),
+                ("control state witness path", self.auto_retention_control_witness_path),
             ):
                 if other is not None and other.resolve() == control_resolved:
                     raise ValueError(
@@ -828,6 +846,7 @@ class AuditLog:
                         ("retention manifest path", self.retention_manifest_path),
                         ("audit anchor path", self.anchor_path),
                         ("audit anchor history path", self.anchor_history_path),
+                        ("control state witness path", self.auto_retention_control_witness_path),
                     ):
                         if other is not None and other.resolve() == anchor_resolved:
                             conflicts.append(label)
@@ -836,6 +855,40 @@ class AuditLog:
                             "AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH conflicts with "
                             + ", ".join(conflicts)
                         )
+                except OSError:
+                    pass
+        if self.auto_retention_control_witness_path is not None:
+            if (
+                self.auto_retention_control_path is None
+                or self.auto_retention_control_anchor_path is None
+            ):
+                self.auto_retention_control_witness_error = (
+                    "AUDIT_RETENTION_AUTO_CONTROL_WITNESS_PATH requires "
+                    "AUDIT_RETENTION_AUTO_CONTROL_PATH and "
+                    "AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH"
+                )
+                self.auto_retention_control_witness_path = None
+            else:
+                try:
+                    witness_resolved = self.auto_retention_control_witness_path.resolve()
+                    conflicts = []
+                    for label, other in (
+                        ("control state path", self.auto_retention_control_path),
+                        ("control lock path", self.auto_retention_control_lock_path),
+                        ("control state anchor path", self.auto_retention_control_anchor_path),
+                        ("audit log path", self.path),
+                        ("retention manifest path", self.retention_manifest_path),
+                        ("audit anchor path", self.anchor_path),
+                        ("audit anchor history path", self.anchor_history_path),
+                    ):
+                        if other is not None and other.resolve() == witness_resolved:
+                            conflicts.append(label)
+                    if conflicts:
+                        self.auto_retention_control_witness_error = (
+                            "AUDIT_RETENTION_AUTO_CONTROL_WITNESS_PATH conflicts with "
+                            + ", ".join(conflicts)
+                        )
+                        self.auto_retention_control_witness_path = None
                 except OSError:
                     pass
         self.anchor_history_error: str | None = None
@@ -874,6 +927,13 @@ class AuditLog:
             logger.warning(
                 "audit control state anchor misconfigured: %s",
                 self.auto_retention_control_anchor_error,
+            )
+        if self.auto_retention_control_witness_error:
+            self._misconfigured = True
+            self._set_last_error(self.auto_retention_control_witness_error)
+            logger.warning(
+                "audit control state witness misconfigured: %s",
+                self.auto_retention_control_witness_error,
             )
         self._lock = _path_lock(self.path) if self.path is not None else threading.Lock()
         self._crypto_lock = threading.RLock()
@@ -1480,6 +1540,15 @@ class AuditLog:
             auto_retention_control_anchor_entries = (
                 self._auto_retention_control_anchor_entries
             )
+            auto_retention_control_witness_sequence = (
+                self._auto_retention_control_witness_sequence
+            )
+            auto_retention_control_witness_hash = (
+                self._auto_retention_control_witness_hash
+            )
+            auto_retention_control_witness_entries = (
+                self._auto_retention_control_witness_entries
+            )
             auto_retention_recent_runs = [
                 dict(item) for item in reversed(self._auto_retention_history)
             ]
@@ -1652,6 +1721,18 @@ class AuditLog:
             "auto_retention_control_anchor_hash": auto_retention_control_anchor_hash,
             "auto_retention_control_anchor_entries": (
                 auto_retention_control_anchor_entries
+            ),
+            "auto_retention_control_witness_configured": (
+                self.auto_retention_control_witness_path is not None
+            ),
+            "auto_retention_control_witness_sequence": (
+                auto_retention_control_witness_sequence
+            ),
+            "auto_retention_control_witness_hash": (
+                auto_retention_control_witness_hash
+            ),
+            "auto_retention_control_witness_entries": (
+                auto_retention_control_witness_entries
             ),
             "auto_retention_scheduler_started_at": auto_retention_scheduler_started_at,
             "auto_retention_overdue": auto_overdue,
@@ -3096,8 +3177,8 @@ class AuditLog:
             "signature": signature,
         }
 
-    def _auto_retention_control_source_sig_locked(self) -> tuple[Any, Any]:
-        """状态文件与锚链文件 stat 指纹；任一变化都会触发重新验签与防回滚校验。"""
+    def _auto_retention_control_source_sig_locked(self) -> tuple[Any, Any, Any]:
+        """状态、锚链与外部见证文件 stat 指纹；任一变化都会触发重新验签与防回滚校验。"""
         state_sig: tuple[int, int, int] | None = None
         if self.auto_retention_control_path is not None:
             try:
@@ -3120,7 +3201,18 @@ class AuditLog:
                 )
             except OSError:
                 anchor_sig = None
-        return state_sig, anchor_sig
+        witness_sig: tuple[int, int, int] | None = None
+        if self.auto_retention_control_witness_path is not None:
+            try:
+                st = self.auto_retention_control_witness_path.stat()
+                witness_sig = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    getattr(st, "st_ino", 0),
+                )
+            except OSError:
+                witness_sig = None
+        return state_sig, anchor_sig, witness_sig
 
     def _set_auto_retention_control_anchor_stats(
         self, info: dict[str, Any] | None
@@ -3137,6 +3229,11 @@ class AuditLog:
 
     def _load_auto_retention_control_anchor_locked(self) -> dict[str, Any] | None:
         """读取并校验共享控制状态追加式单调锚链；不存在返回 None。"""
+        if self.auto_retention_control_witness_error:
+            raise AuditRetentionError(
+                "automatic retention control state witness invalid: "
+                + self.auto_retention_control_witness_error
+            )
         path = self.auto_retention_control_anchor_path
         if path is None:
             return None
@@ -3148,6 +3245,7 @@ class AuditLog:
         try:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            self._verify_auto_retention_control_witness_locked(None)
             return None
         except OSError as exc:
             raise AuditRetentionError(
@@ -3162,6 +3260,7 @@ class AuditLog:
         expected_prev_hash = GENESIS_HASH
         previous_sequence = 0
         last_info: dict[str, Any] | None = None
+        entries: list[dict[str, Any]] = []
         for index, line in enumerate(lines, start=1):
             try:
                 parsed = json.loads(line)
@@ -3228,6 +3327,7 @@ class AuditLog:
             )
             expected_prev_hash = entry_hash
             previous_sequence = sequence
+            entries.append(parsed)
             last_info = {
                 "version": 1,
                 "history_seq": history_seq,
@@ -3237,7 +3337,87 @@ class AuditLog:
                 "prev_hash": prev_hash,
                 "entry_hash": entry_hash,
             }
+        self._verify_auto_retention_control_witness_locked(entries)
         return last_info
+
+    def _set_auto_retention_control_witness_stats(
+        self, entries: list[dict[str, Any]] | None, *, count: int | None = None
+    ) -> None:
+        with self._stats_lock:
+            if not entries:
+                self._auto_retention_control_witness_sequence = 0
+                self._auto_retention_control_witness_hash = None
+                self._auto_retention_control_witness_entries = 0
+            else:
+                last = entries[-1]
+                self._auto_retention_control_witness_sequence = int(last["sequence"])
+                self._auto_retention_control_witness_hash = str(last["entry_hash"])
+                self._auto_retention_control_witness_entries = (
+                    len(entries) if count is None else int(count)
+                )
+
+    def _verify_auto_retention_control_witness_locked(
+        self, anchor_entries: list[dict[str, Any]] | None
+    ) -> None:
+        """校验外部见证文件是锚链的完整前缀；见证超前于锚链即检出整链回滚。"""
+        witness_path = self.auto_retention_control_witness_path
+        if witness_path is None:
+            return
+        try:
+            raw = witness_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if anchor_entries:
+                raise AuditRetentionError(
+                    "automatic retention control state witness invalid: witness missing"
+                )
+            self._set_auto_retention_control_witness_stats(None)
+            return
+        except OSError as exc:
+            raise AuditRetentionError(
+                f"automatic retention control state witness read failed: {exc}"
+            ) from exc
+        lines = raw.splitlines()
+        if not lines or any(not line.strip() for line in lines):
+            raise AuditRetentionError(
+                "automatic retention control state witness invalid: "
+                "empty or malformed witness history"
+            )
+        witness_entries: list[dict[str, Any]] = []
+        for index, line in enumerate(lines, start=1):
+            try:
+                parsed = json.loads(line)
+            except (ValueError, TypeError) as exc:
+                raise AuditRetentionError(
+                    "automatic retention control state witness invalid: "
+                    f"malformed JSON at line {index}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise AuditRetentionError(
+                    "automatic retention control state witness invalid: "
+                    f"line {index} is not a JSON object"
+                )
+            witness_entries.append(parsed)
+        anchor_list = anchor_entries or []
+        if not anchor_list:
+            raise AuditRetentionError(
+                "automatic retention control state witness invalid: "
+                "anchor missing while witness present"
+            )
+        if len(witness_entries) > len(anchor_list):
+            raise AuditRetentionError(
+                "automatic retention control state witness invalid: "
+                f"anchor chain ({len(anchor_list)} entries) shorter than witness "
+                f"({len(witness_entries)} entries)"
+            )
+        for index, (witness_entry, anchor_entry) in enumerate(
+            zip(witness_entries, anchor_list), start=1
+        ):
+            if witness_entry != anchor_entry:
+                raise AuditRetentionError(
+                    "automatic retention control state witness mismatch: "
+                    f"entry {index} differs from anchor chain"
+                )
+        self._set_auto_retention_control_witness_stats(witness_entries)
 
     def _ensure_auto_retention_control_anchor_absent_locked(self) -> None:
         if self.auto_retention_control_anchor_path is None:
@@ -3413,13 +3593,47 @@ class AuditLog:
             raise AuditRetentionError(message) from exc
 
         anchor_path = self.auto_retention_control_anchor_path
+        witness_path = self.auto_retention_control_witness_path
         anchor_entry: dict[str, Any] | None = None
         anchor_entry_hash: str | None = None
         anchor_history_seq = 0
         anchor_prev_size = 0
         anchor_existed = False
+        anchor_payload: str | None = None
+        witness_old_bytes: bytes | None = None
+        witness_missing_lines: list[str] = []
         if anchor_path is not None:
             anchor_info = self._load_auto_retention_control_anchor_locked()
+            if witness_path is not None:
+                try:
+                    witness_old_bytes = witness_path.read_bytes()
+                except FileNotFoundError:
+                    witness_old_bytes = None
+                except OSError as exc:
+                    message = (
+                        f"automatic retention control state witness read failed: {exc}"
+                    )
+                    self._record_auto_retention_control_sync_error(message)
+                    raise AuditRetentionError(message) from exc
+                if anchor_info is not None:
+                    try:
+                        anchor_lines_before = anchor_path.read_text(
+                            encoding="utf-8"
+                        ).splitlines()
+                    except OSError as exc:
+                        message = (
+                            "automatic retention control state anchor read failed: "
+                            f"{exc}"
+                        )
+                        self._record_auto_retention_control_sync_error(message)
+                        raise AuditRetentionError(message) from exc
+                    with self._stats_lock:
+                        witness_existing_entries = (
+                            self._auto_retention_control_witness_entries
+                        )
+                    witness_missing_lines = anchor_lines_before[
+                        witness_existing_entries:
+                    ]
             expected_sequence = (
                 int(anchor_info["sequence"]) + 1 if anchor_info is not None else 1
             )
@@ -3453,6 +3667,10 @@ class AuditLog:
                 base_entry, label="automatic retention control state anchor"
             )
             anchor_entry_hash = str(base_entry["entry_hash"])
+            anchor_payload = (
+                json.dumps(anchor_entry, ensure_ascii=False, separators=(",", ":"))
+                + "\n"
+            )
             try:
                 anchor_prev_size = anchor_path.stat().st_size
                 anchor_existed = True
@@ -3507,10 +3725,7 @@ class AuditLog:
             raise AuditRetentionError(message) from cause
 
         if anchor_path is not None and anchor_entry is not None:
-            anchor_payload = (
-                json.dumps(anchor_entry, ensure_ascii=False, separators=(",", ":"))
-                + "\n"
-            )
+            assert anchor_payload is not None
             try:
                 anchor_path.parent.mkdir(parents=True, exist_ok=True)
                 with anchor_path.open("a", encoding="utf-8", newline="\n") as handle:
@@ -3542,6 +3757,54 @@ class AuditLog:
                 self._record_auto_retention_control_sync_error(message)
                 raise AuditRetentionError(message) from exc
 
+        if witness_path is not None and anchor_entry is not None:
+            assert anchor_payload is not None
+            witness_payload = (
+                "".join(line + "\n" for line in witness_missing_lines)
+                + anchor_payload
+            )
+            witness_touched = False
+            try:
+                witness_path.parent.mkdir(parents=True, exist_ok=True)
+                with witness_path.open("a", encoding="utf-8", newline="\n") as handle:
+                    witness_touched = True
+                    handle.write(witness_payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    _fsync_directory(witness_path.parent)
+                except OSError as exc:
+                    raise OSError(
+                        f"control state witness directory fsync failed: {exc}"
+                    ) from exc
+            except OSError as exc:
+                witness_restore_error = (
+                    self._restore_auto_retention_control_state_file_locked(
+                        witness_path, witness_old_bytes
+                    )
+                    if witness_touched
+                    else None
+                )
+                anchor_restore_error = (
+                    self._restore_auto_retention_control_anchor_file_locked(
+                        anchor_path, anchor_prev_size, anchor_existed
+                    )
+                )
+                state_restore_error = (
+                    self._restore_auto_retention_control_state_file_locked(
+                        path, old_state_bytes
+                    )
+                )
+                message = f"automatic retention control state witness write failed: {exc}"
+                if witness_restore_error:
+                    message += f"; witness rollback failed: {witness_restore_error}"
+                if anchor_restore_error:
+                    message += f"; anchor rollback failed: {anchor_restore_error}"
+                if state_restore_error:
+                    message += f"; control state rollback failed: {state_restore_error}"
+                self._record_auto_retention_control_sync_error(message)
+                raise AuditRetentionError(message) from exc
+
         self._auto_retention_control_seen = True
         self._auto_retention_control_missing_reported = False
         self._auto_retention_control_last_sig = (
@@ -3555,6 +3818,10 @@ class AuditLog:
                     "history_seq": anchor_history_seq,
                 }
             )
+            if witness_path is not None:
+                self._set_auto_retention_control_witness_stats(
+                    [anchor_entry], count=anchor_history_seq
+                )
         return signed_state
 
     def _apply_auto_retention_control_state_locked(
@@ -3844,6 +4111,12 @@ class AuditLog:
             ),
             "control_anchor_sequence": self._auto_retention_control_anchor_sequence,
             "control_anchor_hash": self._auto_retention_control_anchor_hash,
+            "control_witness_configured": (
+                self.auto_retention_control_witness_path is not None
+            ),
+            "control_witness_sequence": self._auto_retention_control_witness_sequence,
+            "control_witness_hash": self._auto_retention_control_witness_hash,
+            "control_witness_entries": self._auto_retention_control_witness_entries,
             "next_run_at": self._auto_retention_next_run_at,
             "next_delay_seconds": self._auto_retention_next_delay_seconds,
             "backoff_active": self._auto_retention_backoff_active,

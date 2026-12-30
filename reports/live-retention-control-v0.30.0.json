@@ -1,0 +1,94 @@
+{
+  "version": "0.30.0",
+  "generated_at": "2026-12-30T08:25:26Z",
+  "passed": true,
+  "passed_count": 17,
+  "total_count": 17,
+  "checks": [
+    {
+      "name": "production_stack_v0_30_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.30.0 mcp_image=ecommerce-compliance-mcp:0.30.0-mcp"
+    },
+    {
+      "name": "production_witness_separate_named_volume",
+      "passed": true,
+      "detail": "mounts={'/data': 'ecommerce-compliance-mcp-prod_audit_data', '/witness': 'ecommerce-compliance-mcp-prod_audit_witness'}"
+    },
+    {
+      "name": "production_witness_defaults",
+      "passed": true,
+      "detail": "auto_retention_control_sequence=0 auto_retention_control_anchor_sequence=0 auto_retention_control_anchor_entries=0 auto_retention_control_witness_sequence=0 auto_retention_control_witness_entries=0 auto_retention_control_last_sync_error=None"
+    },
+    {
+      "name": "production_control_disabled_conflict_and_noop",
+      "passed": true,
+      "detail": "pause=409/automatic retention scheduler not enabled resume=409/automatic retention scheduler not enabled seq=13334->13334"
+    },
+    {
+      "name": "temp_a_b_startup_witness_defaults",
+      "passed": true,
+      "detail": "a:auto_retention_control_sequence=0 auto_retention_control_anchor_sequence=0 auto_retention_control_anchor_entries=0 auto_retention_control_witness_sequence=0 auto_retention_control_witness_entries=0 auto_retention_control_last_sync_error=None | b:auto_retention_control_sequence=0 auto_retention_control_anchor_sequence=0 auto_retention_control_anchor_entries=0 auto_retention_control_witness_sequence=0 auto_retention_control_witness_entries=0 auto_retention_control_last_sync_error=None"
+    },
+    {
+      "name": "temp_a_b_first_runs_no_control_anchor_witness_files",
+      "passed": true,
+      "detail": "runs_a=2 runs_b=1 seq=12/12"
+    },
+    {
+      "name": "temp_a_pause_writes_state_anchor_witness_sequence1",
+      "passed": true,
+      "detail": "state_seq=1 anchor_seq=1 witness_entries=1"
+    },
+    {
+      "name": "temp_b_observes_pause_and_witness_blocks_cycles",
+      "passed": true,
+      "detail": "b:auto_retention_control_sequence=1 auto_retention_control_anchor_sequence=1 auto_retention_control_anchor_entries=1 auto_retention_control_witness_sequence=1 auto_retention_control_witness_entries=1 auto_retention_control_last_sync_error=None runs=3/1"
+    },
+    {
+      "name": "temp_a_restart_restores_pause_and_witness",
+      "passed": true,
+      "detail": "auto_retention_control_sequence=1 auto_retention_control_anchor_sequence=1 auto_retention_control_anchor_entries=1 auto_retention_control_witness_sequence=1 auto_retention_control_witness_entries=1 auto_retention_control_last_sync_error=None"
+    },
+    {
+      "name": "temp_b_resume_writes_linked_anchor_and_witness_sequence2",
+      "passed": true,
+      "detail": "resume_witness_seq=2 witness_entries=2 runs_b=2 runs_a2=1"
+    },
+    {
+      "name": "temp_whole_chain_rollback_detected_by_witness",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness invalid: anchor chain (1 entries) shorter than witness (2 entries)"
+    },
+    {
+      "name": "temp_witness_tamper_detected_and_fail_closed",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness mismatch: entry 2 differs from anchor chain"
+    },
+    {
+      "name": "temp_witness_missing_detected_and_fail_closed",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness invalid: witness missing"
+    },
+    {
+      "name": "temp_anchor_missing_witness_present_detected",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness invalid: anchor missing while witness present"
+    },
+    {
+      "name": "temp_witness_readonly_write_failure_rolls_back_all_files",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness write failed: [Errno 30] Read-only file system: '/witness/audit-auto-control.witness.jsonl' state_same=True anchor_same=True witness_same=True"
+    },
+    {
+      "name": "temp_witness_lag_prefix_accepted_and_backfilled_on_next_write",
+      "passed": true,
+      "detail": "lag_witness_entries=1 -> after=3 cmd=200/0"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=123a013d0b30620b health=ok seq=13334->13334"
+    }
+  ]
+}
