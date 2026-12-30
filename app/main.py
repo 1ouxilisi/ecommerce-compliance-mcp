@@ -147,6 +147,9 @@ async def lifespan(app: FastAPI):
             message = "invalid production configuration: " + "; ".join(config_errors)
             logger.error(message)
             raise RuntimeError(message)
+    app.state.auto_retention_scheduler_started = (
+        app.state.audit.start_auto_retention_scheduler()
+    )
     auth_health = app.state.key_store.health()
     logger.info(
         "service started: version=%s app_env=%s rules=%s groups=%d keywords=%d "
@@ -155,7 +158,8 @@ async def lifespan(app: FastAPI):
         "audit_fail_closed=%s audit_verify_on_start=%s audit_min_free_bytes=%d "
         "audit_fsync=%s audit_dir_fsync=%s "
         "audit_retention_segments=%d audit_retention_max_bytes=%d "
-        "audit_retention_max_age_seconds=%d audit_retention_manifest=%s "
+        "audit_retention_max_age_seconds=%d audit_retention_auto_interval_seconds=%d "
+        "audit_retention_manifest=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
         __version__,
@@ -177,6 +181,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.retention_segments,
         app.state.audit.retention_max_bytes,
         app.state.audit.retention_max_age_seconds,
+        app.state.audit.auto_retention_interval_seconds,
         bool(
             app.state.audit.retention_manifest_path is not None
             and app.state.audit.retention_manifest_path.exists()
@@ -189,6 +194,10 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        try:
+            app.state.audit.stop_auto_retention_scheduler()
+        except Exception:  # pragma: no cover - 关闭阶段兜底
+            logger.exception("failed to stop audit auto retention scheduler")
         close = getattr(app.state.limiters, "close", None)
         if callable(close):
             close()
@@ -410,6 +419,18 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "manual_retention_pruned_segments": 0,
         "manual_retention_pruned_bytes": 0,
         "manual_retention_manifest_updated": False,
+        "auto_retention_enabled": False,
+        "auto_retention_interval_seconds": 0,
+        "auto_retention_scheduler_running": False,
+        "auto_retention_runs": 0,
+        "auto_retention_failures": 0,
+        "auto_retention_consecutive_failures": 0,
+        "auto_retention_checked": False,
+        "auto_retention_changed": False,
+        "auto_retention_pruned_segments": 0,
+        "auto_retention_pruned_bytes": 0,
+        "auto_retention_manifest_updated": False,
+        "auto_retention_manifest_updates": 0,
         "disk_free_bytes": None,
         "disk_low": False,
         "startup_disk_checked": False,
@@ -563,6 +584,36 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_manual_retention_manifest_updated Whether the last manual retention reconciliation rewrote the retention manifest.",
         "# TYPE ecommerce_compliance_audit_manual_retention_manifest_updated gauge",
         f"ecommerce_compliance_audit_manual_retention_manifest_updated {int(bool(audit_status.get('manual_retention_manifest_updated', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_enabled Whether periodic automatic audit retention reconciliation is configured.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_enabled gauge",
+        f"ecommerce_compliance_audit_auto_retention_enabled {int(bool(audit_status.get('auto_retention_enabled', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_interval_seconds Configured automatic audit retention reconciliation interval in seconds (0 disables).",
+        "# TYPE ecommerce_compliance_audit_auto_retention_interval_seconds gauge",
+        f"ecommerce_compliance_audit_auto_retention_interval_seconds {int(audit_status.get('auto_retention_interval_seconds', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_scheduler_running Whether the automatic retention scheduler thread is currently running.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_scheduler_running gauge",
+        f"ecommerce_compliance_audit_auto_retention_scheduler_running {int(bool(audit_status.get('auto_retention_scheduler_running', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_runs_total Automatic audit retention reconciliation attempts in this process.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_runs_total counter",
+        f"ecommerce_compliance_audit_auto_retention_runs_total {int(audit_status.get('auto_retention_runs', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_failures_total Failed automatic audit retention reconciliation attempts in this process.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_failures_total counter",
+        f"ecommerce_compliance_audit_auto_retention_failures_total {int(audit_status.get('auto_retention_failures', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_consecutive_failures Consecutive automatic audit retention reconciliation failures.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_consecutive_failures gauge",
+        f"ecommerce_compliance_audit_auto_retention_consecutive_failures {int(audit_status.get('auto_retention_consecutive_failures', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_pruned_segments Archived segments pruned during the last automatic retention reconciliation.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_pruned_segments gauge",
+        f"ecommerce_compliance_audit_auto_retention_pruned_segments {int(audit_status.get('auto_retention_pruned_segments', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_pruned_bytes Archived segment bytes pruned during the last automatic retention reconciliation.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_pruned_bytes gauge",
+        f"ecommerce_compliance_audit_auto_retention_pruned_bytes {int(audit_status.get('auto_retention_pruned_bytes', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_manifest_updates_total Automatic reconciliations that rewrote or upgraded the retention manifest.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_manifest_updates_total counter",
+        f"ecommerce_compliance_audit_auto_retention_manifest_updates_total {int(audit_status.get('auto_retention_manifest_updates', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_last_manifest_updated Whether the last automatic reconciliation rewrote the retention manifest.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_last_manifest_updated gauge",
+        f"ecommerce_compliance_audit_auto_retention_last_manifest_updated {int(bool(audit_status.get('auto_retention_manifest_updated', False)))}",
         "# HELP ecommerce_compliance_audit_records_written_total Audit records appended by this process.",
         "# TYPE ecommerce_compliance_audit_records_written_total counter",
         f"ecommerce_compliance_audit_records_written_total {int(audit_status['records_written'])}",

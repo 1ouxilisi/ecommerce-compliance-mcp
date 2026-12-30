@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.19.0",
+            "APP_VERSION=0.20.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.19.0", "版本 0.19.0")
+        assert_true(health["service_version"] == "0.20.0", "版本 0.20.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -410,6 +410,24 @@ def main() -> int:
             "未启用保留策略时状态默认关闭且不生成保留清单",
         )
         assert_true(
+            audit_status["auto_retention_enabled"] is False
+            and audit_status["auto_retention_interval_seconds"] == 0
+            and audit_status["auto_retention_scheduler_running"] is False
+            and audit_status["auto_retention_runs"] == 0
+            and audit_status["auto_retention_failures"] == 0
+            and audit_status["auto_retention_consecutive_failures"] == 0
+            and audit_status["auto_retention_checked"] is False
+            and audit_status["auto_retention_checked_at"] is None
+            and audit_status["auto_retention_succeeded_at"] is None
+            and audit_status["auto_retention_changed"] is False
+            and audit_status["auto_retention_pruned_segments"] == 0
+            and audit_status["auto_retention_pruned_bytes"] == 0
+            and audit_status["auto_retention_manifest_updated"] is False
+            and audit_status["auto_retention_manifest_updates"] == 0
+            and audit_status["auto_retention_error"] is None,
+            "未配置周期自动对账时间隔时调度默认关闭且不启动线程",
+        )
+        assert_true(
             audit_status["records_written"] == 2 and audit_status["write_failures"] == 0,
             "审计写入计数 2 且无失败",
         )
@@ -531,6 +549,19 @@ def main() -> int:
             and "ecommerce_compliance_audit_manual_retention_pruned_bytes 0" in metrics_text
             and "ecommerce_compliance_audit_manual_retention_manifest_updated 0" in metrics_text,
             "/metrics 暴露运行时手动保留对账状态、裁剪计数与清单更新标记",
+        )
+        assert_true(
+            "ecommerce_compliance_audit_auto_retention_enabled 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_interval_seconds 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_scheduler_running 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_runs_total 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_failures_total 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_consecutive_failures 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_pruned_segments 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_pruned_bytes 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_manifest_updates_total 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_last_manifest_updated 0" in metrics_text,
+            "/metrics 暴露审计保留周期自动对账开关、调度状态与自动清理计数",
         )
         assert_true(
             'ecommerce_compliance_rate_limit_backend_info{backend="sqlite"} 1' in metrics_text
@@ -1261,7 +1292,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.19.0", "MCP 版本 0.19.0")
+            assert_true(mcp_ready["service_version"] == "0.20.0", "MCP 版本 0.20.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

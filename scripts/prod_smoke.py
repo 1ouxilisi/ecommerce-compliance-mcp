@@ -485,6 +485,29 @@ def main(argv: list[str] | None = None) -> int:
         f"error={(manual_status or {}).get('manual_retention_error')}",
     )
 
+    add(
+        "audit_auto_retention_status",
+        status == 200
+        and body.get("code") == 0
+        and isinstance(manual_status, dict)
+        and manual_status.get("auto_retention_enabled") is False
+        and manual_status.get("auto_retention_interval_seconds") == 0
+        and manual_status.get("auto_retention_scheduler_running") is False
+        and manual_status.get("auto_retention_runs") == 0
+        and manual_status.get("auto_retention_failures") == 0
+        and manual_status.get("auto_retention_consecutive_failures") == 0
+        and manual_status.get("auto_retention_checked") is False
+        and manual_status.get("auto_retention_pruned_segments") == 0
+        and manual_status.get("auto_retention_pruned_bytes") == 0
+        and manual_status.get("auto_retention_manifest_updates") == 0
+        and manual_status.get("auto_retention_error") is None,
+        status,
+        f"enabled={(manual_status or {}).get('auto_retention_enabled')} "
+        f"interval={(manual_status or {}).get('auto_retention_interval_seconds')} "
+        f"running={(manual_status or {}).get('auto_retention_scheduler_running')} "
+        f"runs={(manual_status or {}).get('auto_retention_runs')}",
+    )
+
     status, _, raw = call(args.api_base, "/metrics", headers=auth_headers)
     metrics_text = raw.decode("utf-8", errors="replace") if status == 200 else ""
     add(
@@ -496,6 +519,22 @@ def main(argv: list[str] | None = None) -> int:
         and "ecommerce_compliance_audit_manual_retention_manifest_updated 0" in metrics_text,
         status,
         "checked=1 pruned_segments=0 pruned_bytes=0 manifest_updated=0",
+    )
+
+    add(
+        "metrics_audit_auto_retention",
+        status == 200
+        and "ecommerce_compliance_audit_auto_retention_enabled 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_interval_seconds 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_scheduler_running 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_runs_total 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_failures_total 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_pruned_segments 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_pruned_bytes 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_manifest_updates_total 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_last_manifest_updated 0" in metrics_text,
+        status,
+        "enabled=0 interval=0 running=0 runs=0 failures=0",
     )
 
     if not args.skip_mcp:

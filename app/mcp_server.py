@@ -100,6 +100,8 @@ def _reset_runtime_state() -> None:
             close = getattr(_limiters, "close", None)
             if callable(close):
                 close()
+        if _audit is not None:
+            _audit.stop_auto_retention_scheduler()
         _engine = None
         _store = None
         _audit = None
@@ -162,6 +164,7 @@ def _initialize_runtime() -> None:
     audit.run_startup_retention()
     _get_limiters()
     _validate_production_config()
+    audit.start_auto_retention_scheduler()
 
 
 def _max_text_length() -> int:

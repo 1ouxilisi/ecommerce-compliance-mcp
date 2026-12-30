@@ -21,6 +21,8 @@ fsync 失败时回滚本次未同步的追加并计入写入失败（失败关�
 确保新建/重命名后的目录项在断电后仍可恢复（Windows 开发环境自动跳过目录 fsync）。
 可选配置 `AUDIT_RETENTION_MAX_AGE_SECONDS`（非负整数秒，默认 0 关闭）后，按归档段 mtime 裁剪超过年龄上限的旧段，
 始终保留最新 1 个归档段；启动期执行保留策略即时收敛并记录 `startup_retention_*` 状态。
+可选配置 `AUDIT_RETENTION_AUTO_INTERVAL_SECONDS`（非负整数秒，默认 0 关闭）后，后台线程按周期自动执行
+运行时保留对账（与手动对账共用跨进程文件锁），记录 `auto_retention_*` 状态并在失败时降级健康检查。
 """
 
 from __future__ import annotations
@@ -444,6 +446,7 @@ class AuditLog:
         retention_segments: int | None = None,
         retention_max_bytes: int | None = None,
         retention_max_age_seconds: int | None = None,
+        retention_auto_interval_seconds: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -461,6 +464,11 @@ class AuditLog:
                 os.getenv("AUDIT_RETENTION_MAX_AGE_SECONDS")
             )
         self.retention_max_age_seconds = max(0, int(retention_max_age_seconds))
+        if retention_auto_interval_seconds is None:
+            retention_auto_interval_seconds = _parse_nonnegative_int(
+                os.getenv("AUDIT_RETENTION_AUTO_INTERVAL_SECONDS")
+            )
+        self.auto_retention_interval_seconds = max(0, int(retention_auto_interval_seconds))
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
         self.retention_error: str | None = None
@@ -491,6 +499,21 @@ class AuditLog:
         self.manual_retention_pruned_bytes = 0
         self.manual_retention_manifest_updated = False
         self.manual_retention_error: str | None = None
+        self.auto_retention_runs = 0
+        self.auto_retention_failures = 0
+        self.auto_retention_consecutive_failures = 0
+        self.auto_retention_checked = False
+        self.auto_retention_checked_at: str | None = None
+        self.auto_retention_succeeded_at: str | None = None
+        self.auto_retention_changed = False
+        self.auto_retention_pruned_segments = 0
+        self.auto_retention_pruned_bytes = 0
+        self.auto_retention_manifest_updated = False
+        self.auto_retention_manifest_updates = 0
+        self.auto_retention_error: str | None = None
+        self._auto_retention_stop: threading.Event | None = None
+        self._auto_retention_thread: threading.Thread | None = None
+        self._auto_retention_lock = threading.Lock()
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -1001,6 +1024,8 @@ class AuditLog:
             return False
         if self.manual_retention_error:
             return False
+        if self.auto_retention_error:
+            return False
         if self.path is None:
             return True
         if not self.enabled:
@@ -1062,6 +1087,18 @@ class AuditLog:
             manual_retention_pruned_bytes = self.manual_retention_pruned_bytes
             manual_retention_manifest_updated = self.manual_retention_manifest_updated
             manual_retention_error = self.manual_retention_error
+            auto_retention_runs = self.auto_retention_runs
+            auto_retention_failures = self.auto_retention_failures
+            auto_retention_consecutive_failures = self.auto_retention_consecutive_failures
+            auto_retention_checked = self.auto_retention_checked
+            auto_retention_checked_at = self.auto_retention_checked_at
+            auto_retention_succeeded_at = self.auto_retention_succeeded_at
+            auto_retention_changed = self.auto_retention_changed
+            auto_retention_pruned_segments = self.auto_retention_pruned_segments
+            auto_retention_pruned_bytes = self.auto_retention_pruned_bytes
+            auto_retention_manifest_updated = self.auto_retention_manifest_updated
+            auto_retention_manifest_updates = self.auto_retention_manifest_updates
+            auto_retention_error = self.auto_retention_error
             retention_pruned_segments = self.retention_pruned_segments
             retention_pruned_bytes = self.retention_pruned_bytes
         retention_archived_bytes: int | None = 0
@@ -1166,6 +1203,24 @@ class AuditLog:
             "manual_retention_pruned_bytes": manual_retention_pruned_bytes,
             "manual_retention_manifest_updated": manual_retention_manifest_updated,
             "manual_retention_error": manual_retention_error,
+            "auto_retention_enabled": bool(self.auto_retention_interval_seconds > 0),
+            "auto_retention_interval_seconds": self.auto_retention_interval_seconds,
+            "auto_retention_scheduler_running": bool(
+                self._auto_retention_thread is not None
+                and self._auto_retention_thread.is_alive()
+            ),
+            "auto_retention_runs": auto_retention_runs,
+            "auto_retention_failures": auto_retention_failures,
+            "auto_retention_consecutive_failures": auto_retention_consecutive_failures,
+            "auto_retention_checked": auto_retention_checked,
+            "auto_retention_checked_at": auto_retention_checked_at,
+            "auto_retention_succeeded_at": auto_retention_succeeded_at,
+            "auto_retention_changed": auto_retention_changed,
+            "auto_retention_pruned_segments": auto_retention_pruned_segments,
+            "auto_retention_pruned_bytes": auto_retention_pruned_bytes,
+            "auto_retention_manifest_updated": auto_retention_manifest_updated,
+            "auto_retention_manifest_updates": auto_retention_manifest_updates,
+            "auto_retention_error": auto_retention_error,
             "last_error": last_error,
             "last_error_at": last_error_at,
         }
@@ -2098,6 +2153,201 @@ class AuditLog:
             pruned_bytes,
         )
         return result
+
+    def auto_reconcile_retention(self) -> dict[str, Any]:
+        """按当前配置执行一次周期自动保留对账，并记录 ``auto_retention_*`` 状态。
+
+        与手动对账共用同一套锁、清单写入和裁剪逻辑，但不改写 ``manual_retention_*``
+        统计；失败时记录 ``auto_retention_error``、累加连续失败计数并抛出
+        ``AuditRetentionError``，下一次成功自动恢复健康。
+        """
+        current_policy = {
+            "segments": self.retention_segments,
+            "max_bytes": self.retention_max_bytes,
+            "max_age_seconds": self.retention_max_age_seconds,
+            "enabled": self._retention_policy_enabled(),
+        }
+        if self.path is None or self.retention_manifest_path is None or self._lock_path is None:
+            return {
+                "checked_at": utc_now(),
+                "available": False,
+                "reason": "audit path not configured",
+                "current_policy": current_policy,
+                "changed": False,
+                "manifest_updated": False,
+                "pruned_segments": 0,
+                "pruned_bytes": 0,
+                "pruned_segment_names": [],
+                "before_plan": None,
+                "after_plan": None,
+            }
+
+        def _manifest_signature() -> tuple[int, int, int] | None:
+            path = self.retention_manifest_path
+            if path is None:
+                return None
+            try:
+                st = path.stat()
+            except OSError:
+                return None
+            return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+
+        with self._stats_lock:
+            before_segments = self.retention_pruned_segments
+            before_bytes = self.retention_pruned_bytes
+        manifest_before = _manifest_signature()
+
+        def _record_failure(message: str) -> None:
+            manifest_updated = _manifest_signature() != manifest_before
+            with self._stats_lock:
+                pruned_segments = self.retention_pruned_segments - before_segments
+                pruned_bytes = self.retention_pruned_bytes - before_bytes
+                self.auto_retention_runs += 1
+                self.auto_retention_failures += 1
+                self.auto_retention_consecutive_failures += 1
+                self.auto_retention_checked = True
+                self.auto_retention_checked_at = utc_now()
+                self.auto_retention_changed = bool(
+                    manifest_updated or pruned_segments > 0 or pruned_bytes > 0
+                )
+                self.auto_retention_pruned_segments = pruned_segments
+                self.auto_retention_pruned_bytes = pruned_bytes
+                self.auto_retention_manifest_updated = manifest_updated
+                if manifest_updated:
+                    self.auto_retention_manifest_updates += 1
+                self.auto_retention_error = message
+
+        if self.retention_error:
+            message = self.retention_error
+            _record_failure(message)
+            logger.error("audit auto retention reconcile failed: %s", message)
+            raise AuditRetentionError(message)
+        if not self.enabled:
+            message = "audit log not enabled"
+            _record_failure(message)
+            logger.error("audit auto retention reconcile failed: %s", message)
+            raise AuditRetentionError(message)
+
+        try:
+            with self._crypto_lock:
+                with self._lock:
+                    with _interprocess_lock(self._lock_path):
+                        before_plan = self._retention_plan_locked(
+                            retention_segments=self.retention_segments,
+                            retention_max_bytes=self.retention_max_bytes,
+                            retention_max_age_seconds=self.retention_max_age_seconds,
+                        )
+                        if before_plan.get("available") is not True:
+                            raise AuditRetentionError(
+                                str(before_plan.get("reason") or "retention plan unavailable")
+                            )
+                        manifest_updated = self._reconcile_retention_locked()
+                        after_plan = self._retention_plan_locked(
+                            retention_segments=self.retention_segments,
+                            retention_max_bytes=self.retention_max_bytes,
+                            retention_max_age_seconds=self.retention_max_age_seconds,
+                        )
+        except Exception as exc:
+            message = str(exc)
+            _record_failure(message)
+            logger.error("audit auto retention reconcile failed: %s", message)
+            if isinstance(exc, AuditRetentionError):
+                raise
+            raise AuditRetentionError(message) from exc
+
+        checked_at = utc_now()
+        with self._stats_lock:
+            pruned_segments = self.retention_pruned_segments - before_segments
+            pruned_bytes = self.retention_pruned_bytes - before_bytes
+            self.auto_retention_runs += 1
+            self.auto_retention_consecutive_failures = 0
+            self.auto_retention_checked = True
+            self.auto_retention_checked_at = checked_at
+            self.auto_retention_succeeded_at = checked_at
+            changed = bool(manifest_updated or pruned_segments > 0 or pruned_bytes > 0)
+            self.auto_retention_changed = changed
+            self.auto_retention_pruned_segments = pruned_segments
+            self.auto_retention_pruned_bytes = pruned_bytes
+            self.auto_retention_manifest_updated = manifest_updated
+            if manifest_updated:
+                self.auto_retention_manifest_updates += 1
+            self.auto_retention_error = None
+        result = {
+            "checked_at": checked_at,
+            "available": True,
+            "reason": "ok",
+            "current_policy": current_policy,
+            "changed": changed,
+            "manifest_updated": manifest_updated,
+            "pruned_segments": pruned_segments,
+            "pruned_bytes": pruned_bytes,
+            "pruned_segment_names": list(before_plan.get("prune_segments") or []),
+            "before_plan": before_plan,
+            "after_plan": after_plan,
+        }
+        logger.info(
+            "audit auto retention reconciled: changed=%s manifest_updated=%s "
+            "pruned_segments=%d pruned_bytes=%d",
+            changed,
+            manifest_updated,
+            pruned_segments,
+            pruned_bytes,
+        )
+        return result
+
+    def _auto_retention_loop(self, stop_event: threading.Event) -> None:
+        """周期自动对账线程主体：等待间隔后执行一次对账，失败记录后继续等待下一周期。"""
+        while not stop_event.wait(self.auto_retention_interval_seconds):
+            try:
+                self.auto_reconcile_retention()
+            except AuditRetentionError:
+                continue
+            except Exception as exc:  # pragma: no cover - 防御性兜底，避免后台线程静默退出
+                logger.error("audit auto retention loop unexpected error: %s", exc)
+
+    def start_auto_retention_scheduler(self) -> bool:
+        """按配置启动周期自动对账后台守护线程；未启用、未配置路径或已运行时返回 False。"""
+        if self.auto_retention_interval_seconds <= 0:
+            return False
+        if self.path is None or not self.enabled:
+            return False
+        with self._auto_retention_lock:
+            existing = self._auto_retention_thread
+            if existing is not None and existing.is_alive():
+                return False
+            stop_event = threading.Event()
+            thread = threading.Thread(
+                target=self._auto_retention_loop,
+                args=(stop_event,),
+                name="audit-retention-auto",
+                daemon=True,
+            )
+            self._auto_retention_stop = stop_event
+            self._auto_retention_thread = thread
+            thread.start()
+        logger.info(
+            "audit auto retention scheduler started: interval_seconds=%d",
+            self.auto_retention_interval_seconds,
+        )
+        return True
+
+    def stop_auto_retention_scheduler(self, timeout: float = 5.0) -> bool:
+        """停止周期自动对账线程并等待退出；返回线程是否已停止。"""
+        with self._auto_retention_lock:
+            thread = self._auto_retention_thread
+            stop_event = self._auto_retention_stop
+            self._auto_retention_stop = None
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+        with self._auto_retention_lock:
+            if self._auto_retention_thread is thread:
+                self._auto_retention_thread = None
+        stopped = thread is None or not thread.is_alive()
+        if stopped and thread is not None:
+            logger.info("audit auto retention scheduler stopped")
+        return stopped
 
     def _ensure_retention_consistent_locked(self) -> None:
         """写入前确认保留清单有效，并在轮转失败遗留未登记归档段时自动收敛。"""

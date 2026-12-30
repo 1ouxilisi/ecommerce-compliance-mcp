@@ -1,0 +1,69 @@
+{
+  "version": "0.20.0",
+  "generated_at": "2026-12-30T01:39:01Z",
+  "passed": true,
+  "passed_count": 12,
+  "total_count": 12,
+  "checks": [
+    {
+      "name": "production_stack_v0_20_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.20.0 mcp_image=ecommerce-compliance-mcp:0.20.0-mcp"
+    },
+    {
+      "name": "production_auto_retention_defaults",
+      "passed": true,
+      "detail": "enabled=False interval=0 running=False"
+    },
+    {
+      "name": "production_auto_retention_disabled_noop",
+      "passed": true,
+      "detail": "runs=0 seq=8318->8318"
+    },
+    {
+      "name": "temp_creates_archive_segments_without_auto_scheduler",
+      "passed": true,
+      "detail": "records=42 archives=6 manifest=False"
+    },
+    {
+      "name": "startup_converges_with_auto_scheduler_running",
+      "passed": true,
+      "detail": "archives=['audit.jsonl.00000005', 'audit.jsonl.00000006'] interval=2 running=True"
+    },
+    {
+      "name": "auto_retention_prunes_orphans_and_updates_manifest",
+      "passed": true,
+      "detail": "runs=1 manifest_updates=1 archives=['audit.jsonl.00000005', 'audit.jsonl.00000006']"
+    },
+    {
+      "name": "auto_retention_idle_cycles_idempotent",
+      "passed": true,
+      "detail": "runs=3 manifest_same=True changed=False"
+    },
+    {
+      "name": "auto_retention_corrupt_manifest_fails_closed_until_recovery",
+      "passed": true,
+      "detail": "failures=2 consecutive=2 ready=503 health=degraded"
+    },
+    {
+      "name": "auto_retention_recovers_after_manifest_restore",
+      "passed": true,
+      "detail": "healthy=True error=None ready=200 health=ok"
+    },
+    {
+      "name": "offline_bundle_verify_after_auto_retention",
+      "passed": true,
+      "detail": "rc=0 valid=True policy=2"
+    },
+    {
+      "name": "auto_retention_unconfigured_audit_does_not_schedule",
+      "passed": true,
+      "detail": "enabled=True running=False runs=0"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=4d7a5eca6734f7c2 health=ok seq=8318->8318"
+    }
+  ]
+}
