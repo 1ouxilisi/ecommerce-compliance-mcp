@@ -37,6 +37,8 @@ fsync 失败时回滚本次未同步的追加并计入写入失败（失败关�
 最近失败时间与错误；失败恢复后错误字段清空，但最近失败信息与历史仍保留。
 运行时可通过 `pause_auto_retention_scheduler()` / `resume_auto_retention_scheduler()` 暂停与恢复调度：
 暂停时清空下一周期截止时间并保留后台线程，看门狗不误报 overdue/降级；恢复时按当前退避与抖动重新计算下一周期。
+可选配置 `AUDIT_RETENTION_AUTO_CONTROL_PATH` 后，暂停/恢复状态持久化为共享 JSON 状态文件（带序号、跨进程 `.lock`
+与原子替换+fsync），API/MCP 多进程共享同一暂停状态并自动同步；进程重启后恢复已持久化的暂停状态，同步失败记录错误并失败关闭控制端点。
 """
 
 from __future__ import annotations
@@ -103,6 +105,7 @@ DEFAULT_AUTO_RETENTION_OVERDUE_GRACE_SECONDS = 300
 DEFAULT_AUTO_RETENTION_LOCK_TIMEOUT_SECONDS = 30
 DEFAULT_AUTO_RETENTION_HISTORY_SIZE = 20
 MAX_AUTO_RETENTION_HISTORY_SIZE = 200
+AUTO_RETENTION_CONTROL_POLL_SECONDS = 0.25
 _LOCK_BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
 
 
@@ -582,6 +585,7 @@ class AuditLog:
         retention_auto_jitter_seconds: int | None = None,
         retention_auto_backoff_max_seconds: int | None = None,
         retention_auto_history_size: int | None = None,
+        retention_auto_control_path: str | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -649,6 +653,21 @@ class AuditLog:
         self.auto_retention_history_size = min(
             MAX_AUTO_RETENTION_HISTORY_SIZE,
             max(0, int(retention_auto_history_size)),
+        )
+        if retention_auto_control_path is None:
+            retention_auto_control_path = os.getenv(
+                "AUDIT_RETENTION_AUTO_CONTROL_PATH", ""
+            )
+        raw_control_path = str(retention_auto_control_path or "").strip()
+        self.auto_retention_control_path: Path | None = (
+            Path(raw_control_path).expanduser() if raw_control_path else None
+        )
+        self.auto_retention_control_lock_path: Path | None = (
+            self.auto_retention_control_path.with_name(
+                self.auto_retention_control_path.name + ".lock"
+            )
+            if self.auto_retention_control_path is not None
+            else None
         )
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
@@ -722,6 +741,12 @@ class AuditLog:
         self._auto_retention_lock = threading.Lock()
         self._auto_retention_cond = threading.Condition()
         self._auto_retention_control_seq = 0
+        self.auto_retention_control_sync_errors = 0
+        self.auto_retention_control_last_sync_error: str | None = None
+        self._auto_retention_control_applied_seq = 0
+        self._auto_retention_control_last_sig: tuple[int, int, int] | None = None
+        self._auto_retention_control_seen = False
+        self._auto_retention_control_missing_reported = False
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -737,6 +762,18 @@ class AuditLog:
             if self.path is not None
             else None
         )
+        if self.auto_retention_control_path is not None:
+            control_resolved = self.auto_retention_control_path.resolve()
+            for label, other in (
+                ("audit log path", self.path),
+                ("retention manifest path", self.retention_manifest_path),
+                ("audit anchor path", self.anchor_path),
+                ("audit anchor history path", self.anchor_history_path),
+            ):
+                if other is not None and other.resolve() == control_resolved:
+                    raise ValueError(
+                        f"AUDIT_RETENTION_AUTO_CONTROL_PATH conflicts with {label}"
+                    )
         self.anchor_history_error: str | None = None
         self.fail_closed = (
             bool(fail_closed)
@@ -1280,6 +1317,8 @@ class AuditLog:
     def status(self) -> dict[str, Any]:
         """返回进程内审计运行时状态（不含路径与密钥，不扫描审计日志）。"""
         self.refresh_revocation_list(nonblocking=True)
+        if self.auto_retention_control_path is not None:
+            self._sync_auto_retention_control_from_file()
         disk_free_bytes: int | None = None
         disk_low = False
         if self.enabled and self.path is not None:
@@ -1352,6 +1391,11 @@ class AuditLog:
             auto_retention_last_resumed_at = self.auto_retention_last_resumed_at
             auto_retention_pauses = self.auto_retention_pauses
             auto_retention_resumes = self.auto_retention_resumes
+            auto_retention_control_sequence = self._auto_retention_control_applied_seq
+            auto_retention_control_sync_errors = self.auto_retention_control_sync_errors
+            auto_retention_control_last_sync_error = (
+                self.auto_retention_control_last_sync_error
+            )
             auto_retention_recent_runs = [
                 dict(item) for item in reversed(self._auto_retention_history)
             ]
@@ -1504,6 +1548,10 @@ class AuditLog:
             "auto_retention_last_resumed_at": auto_retention_last_resumed_at,
             "auto_retention_pauses": auto_retention_pauses,
             "auto_retention_resumes": auto_retention_resumes,
+            "auto_retention_control_shared": self.auto_retention_control_path is not None,
+            "auto_retention_control_sequence": auto_retention_control_sequence,
+            "auto_retention_control_sync_errors": auto_retention_control_sync_errors,
+            "auto_retention_control_last_sync_error": auto_retention_control_last_sync_error,
             "auto_retention_scheduler_started_at": auto_retention_scheduler_started_at,
             "auto_retention_overdue": auto_overdue,
             "auto_retention_overdue_grace_seconds": self.auto_retention_overdue_grace_seconds,
@@ -2833,6 +2881,387 @@ class AuditLog:
             self._auto_retention_next_delay_seconds = None
             self._auto_retention_backoff_active = False
 
+    def _record_auto_retention_control_sync_error(self, message: str) -> None:
+        with self._stats_lock:
+            self.auto_retention_control_sync_errors += 1
+            self.auto_retention_control_last_sync_error = message
+        logger.error("audit auto retention control sync failed: %s", message)
+
+    def _read_auto_retention_control_state_locked(self) -> dict[str, Any] | None:
+        """读取共享暂停状态文件；不存在返回 None，格式/IO 错误抛 AuditRetentionError。"""
+        path = self.auto_retention_control_path
+        if path is None:
+            return None
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise AuditRetentionError(
+                f"automatic retention control state read failed: {exc}"
+            ) from exc
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise AuditRetentionError(
+                f"automatic retention control state invalid: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise AuditRetentionError(
+                "automatic retention control state invalid: not an object"
+            )
+        version = parsed.get("version")
+        sequence = parsed.get("sequence")
+        paused = parsed.get("paused")
+        paused_at = parsed.get("paused_at")
+        last_resumed_at = parsed.get("last_resumed_at")
+        updated_at = parsed.get("updated_at")
+        if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: unsupported version"
+            )
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: malformed sequence"
+            )
+        if not isinstance(paused, bool):
+            raise AuditRetentionError(
+                "automatic retention control state invalid: malformed paused flag"
+            )
+        for field_name, value in (
+            ("paused_at", paused_at),
+            ("last_resumed_at", last_resumed_at),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value.strip()
+            ):
+                raise AuditRetentionError(
+                    f"automatic retention control state invalid: malformed {field_name}"
+                )
+        if not isinstance(updated_at, str) or not updated_at.strip():
+            raise AuditRetentionError(
+                "automatic retention control state invalid: malformed updated_at"
+            )
+        if paused and paused_at is None:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: paused state missing paused_at"
+            )
+        if not paused and paused_at is not None:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: active state has paused_at"
+            )
+        return {
+            "version": 1,
+            "sequence": sequence,
+            "paused": paused,
+            "paused_at": paused_at,
+            "last_resumed_at": last_resumed_at,
+            "updated_at": updated_at,
+        }
+
+    def _write_auto_retention_control_state_locked(
+        self, state: dict[str, Any]
+    ) -> None:
+        """原子写出共享暂停状态（临时文件+fsync+os.replace+目录 fsync）。"""
+        path = self.auto_retention_control_path
+        if path is None:
+            return
+        tmp_path = path.with_name(
+            f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(
+                    json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+                    + "\n"
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            try:
+                _fsync_directory(path.parent)
+            except OSError as exc:
+                raise AuditRetentionError(
+                    f"automatic retention control state directory fsync failed: {exc}"
+                ) from exc
+        except AuditRetentionError as exc:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._record_auto_retention_control_sync_error(str(exc))
+            raise
+        except OSError as exc:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            message = f"automatic retention control state write failed: {exc}"
+            self._record_auto_retention_control_sync_error(message)
+            raise AuditRetentionError(message) from exc
+        self._auto_retention_control_seen = True
+        self._auto_retention_control_missing_reported = False
+        try:
+            st = path.stat()
+            self._auto_retention_control_last_sig = (
+                st.st_mtime_ns,
+                st.st_size,
+                getattr(st, "st_ino", 0),
+            )
+        except OSError:
+            self._auto_retention_control_last_sig = None
+
+    def _apply_auto_retention_control_state_locked(
+        self,
+        state: dict[str, Any],
+        *,
+        count_transition: bool,
+        startup: bool,
+    ) -> bool:
+        """调用方需持有 `_auto_retention_lock`，把共享状态应用到当前进程调度状态。"""
+        seq = int(state["sequence"])
+        paused = bool(state["paused"])
+        paused_at = state.get("paused_at")
+        last_resumed_at = state.get("last_resumed_at")
+        with self._stats_lock:
+            was_paused = self.auto_retention_paused
+            # 调度尚未启动时的状态同步（如启动期 run_startup_retention 内调用
+            # status()）只恢复共享状态，不把暂停/恢复计为本进程的运行时转换；
+            # 随后 start_auto_retention_scheduler() 会真正加载并启动调度。
+            if startup or not self._auto_retention_started:
+                self.auto_retention_paused = paused
+                self.auto_retention_paused_at = paused_at if paused else None
+                if last_resumed_at is not None:
+                    self.auto_retention_last_resumed_at = last_resumed_at
+                if paused:
+                    self._auto_retention_next_run_monotonic = None
+                    self._auto_retention_next_run_at = None
+                    self._auto_retention_next_delay_seconds = None
+                    self._auto_retention_backoff_active = False
+                self._auto_retention_control_applied_seq = seq
+                return was_paused != paused
+            resumed = False
+            if paused:
+                changed = not was_paused
+                if not was_paused:
+                    self.auto_retention_paused = True
+                    self.auto_retention_paused_at = paused_at or utc_now()
+                    if count_transition:
+                        self.auto_retention_pauses += 1
+                    self._auto_retention_next_run_monotonic = None
+                    self._auto_retention_next_run_at = None
+                    self._auto_retention_next_delay_seconds = None
+                    self._auto_retention_backoff_active = False
+                elif self.auto_retention_paused_at is None and paused_at is not None:
+                    self.auto_retention_paused_at = paused_at
+            else:
+                changed = was_paused
+                if was_paused:
+                    self.auto_retention_paused = False
+                    self.auto_retention_paused_at = None
+                    if last_resumed_at is not None:
+                        self.auto_retention_last_resumed_at = last_resumed_at
+                    elif count_transition:
+                        self.auto_retention_last_resumed_at = utc_now()
+                    if count_transition:
+                        self.auto_retention_resumes += 1
+                    resumed = True
+                elif last_resumed_at is not None:
+                    self.auto_retention_last_resumed_at = last_resumed_at
+            self._auto_retention_control_applied_seq = seq
+        if resumed:
+            next_delay, jitter_seconds, backoff_active = (
+                self._compute_auto_retention_delay()
+            )
+            self._schedule_auto_retention_next_run(
+                next_delay,
+                jitter_seconds=jitter_seconds,
+                backoff_active=backoff_active,
+            )
+            logger.info(
+                "audit auto retention scheduler resumed by shared control state: "
+                "next_delay_seconds=%.6f backoff_active=%s",
+                next_delay,
+                backoff_active,
+            )
+        if changed and paused:
+            logger.info("audit auto retention scheduler paused by shared control state")
+        if changed:
+            with self._auto_retention_cond:
+                self._auto_retention_control_seq += 1
+                self._auto_retention_cond.notify_all()
+        return changed
+
+    def _sync_auto_retention_control_from_file_locked(self, *, force: bool = False) -> bool:
+        """调用方需持有 `_auto_retention_lock`；按状态文件序号增量同步当前进程状态。"""
+        path = self.auto_retention_control_path
+        if path is None:
+            return False
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            if (
+                self._auto_retention_control_seen
+                and not self._auto_retention_control_missing_reported
+            ):
+                self._auto_retention_control_missing_reported = True
+                self._record_auto_retention_control_sync_error(
+                    "automatic retention control state file missing"
+                )
+            return False
+        except OSError as exc:
+            self._record_auto_retention_control_sync_error(
+                f"automatic retention control state stat failed: {exc}"
+            )
+            return False
+        sig = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+        if not force and sig == self._auto_retention_control_last_sig:
+            return False
+        self._auto_retention_control_last_sig = sig
+        try:
+            state = self._read_auto_retention_control_state_locked()
+        except AuditRetentionError as exc:
+            self._record_auto_retention_control_sync_error(str(exc))
+            return False
+        if state is None:
+            if (
+                self._auto_retention_control_seen
+                and not self._auto_retention_control_missing_reported
+            ):
+                self._auto_retention_control_missing_reported = True
+                self._record_auto_retention_control_sync_error(
+                    "automatic retention control state file missing"
+                )
+            return False
+        seq = int(state["sequence"])
+        if seq < self._auto_retention_control_applied_seq:
+            self._record_auto_retention_control_sync_error(
+                "automatic retention control state sequence rollback detected: "
+                f"{seq} < {self._auto_retention_control_applied_seq}"
+            )
+            return False
+        self._auto_retention_control_seen = True
+        self._auto_retention_control_missing_reported = False
+        with self._stats_lock:
+            self.auto_retention_control_last_sync_error = None
+        if seq == self._auto_retention_control_applied_seq:
+            return False
+        return self._apply_auto_retention_control_state_locked(
+            state, count_transition=True, startup=False
+        )
+
+    def _sync_auto_retention_control_from_file(self) -> bool:
+        if self.auto_retention_control_path is None:
+            return False
+        with self._auto_retention_lock:
+            return self._sync_auto_retention_control_from_file_locked()
+
+    def _load_auto_retention_control_state_for_start_locked(self) -> None:
+        """启动调度前加载共享状态；文件损坏/缺失/回滚时失败关闭拒绝启动。"""
+        path = self.auto_retention_control_path
+        if path is None:
+            return
+        try:
+            state = self._read_auto_retention_control_state_locked()
+        except AuditRetentionError as exc:
+            self._record_auto_retention_control_sync_error(str(exc))
+            raise
+        if state is None:
+            if self._auto_retention_control_seen or self._auto_retention_control_applied_seq > 0:
+                message = "automatic retention control state file missing"
+                self._record_auto_retention_control_sync_error(message)
+                raise AuditRetentionError(message)
+            return
+        seq = int(state["sequence"])
+        if seq < self._auto_retention_control_applied_seq:
+            message = (
+                "automatic retention control state sequence rollback detected: "
+                f"{seq} < {self._auto_retention_control_applied_seq}"
+            )
+            self._record_auto_retention_control_sync_error(message)
+            raise AuditRetentionError(message)
+        try:
+            st = path.stat()
+            self._auto_retention_control_last_sig = (
+                st.st_mtime_ns,
+                st.st_size,
+                getattr(st, "st_ino", 0),
+            )
+        except OSError:
+            self._auto_retention_control_last_sig = None
+        self._auto_retention_control_seen = True
+        self._auto_retention_control_missing_reported = False
+        with self._stats_lock:
+            self.auto_retention_control_last_sync_error = None
+        self._apply_auto_retention_control_state_locked(
+            state, count_transition=False, startup=True
+        )
+
+    def _shared_control_state_for_command_locked(self) -> dict[str, Any]:
+        """调用方需持有跨进程控制锁与 `_auto_retention_lock`；读取并同步后返回共享状态。"""
+        path = self.auto_retention_control_path
+        if path is None:
+            raise AuditRetentionError("automatic retention control path not configured")
+        try:
+            st = path.stat()
+            self._auto_retention_control_last_sig = (
+                st.st_mtime_ns,
+                st.st_size,
+                getattr(st, "st_ino", 0),
+            )
+        except OSError:
+            pass
+        try:
+            state = self._read_auto_retention_control_state_locked()
+        except AuditRetentionError as exc:
+            self._record_auto_retention_control_sync_error(str(exc))
+            raise
+        if state is None:
+            if (
+                self._auto_retention_control_seen
+                or self._auto_retention_control_applied_seq > 0
+            ):
+                message = "automatic retention control state file missing"
+                if not self._auto_retention_control_missing_reported:
+                    self._auto_retention_control_missing_reported = True
+                    self._record_auto_retention_control_sync_error(message)
+                raise AuditRetentionError(message)
+            return {
+                "version": 1,
+                "sequence": 0,
+                "paused": False,
+                "paused_at": None,
+                "last_resumed_at": None,
+                "updated_at": None,
+            }
+        seq = int(state["sequence"])
+        if seq < self._auto_retention_control_applied_seq:
+            message = (
+                "automatic retention control state sequence rollback detected: "
+                f"{seq} < {self._auto_retention_control_applied_seq}"
+            )
+            self._record_auto_retention_control_sync_error(message)
+            raise AuditRetentionError(message)
+        try:
+            st = path.stat()
+            self._auto_retention_control_last_sig = (
+                st.st_mtime_ns,
+                st.st_size,
+                getattr(st, "st_ino", 0),
+            )
+        except OSError:
+            self._auto_retention_control_last_sig = None
+        self._auto_retention_control_seen = True
+        self._auto_retention_control_missing_reported = False
+        with self._stats_lock:
+            self.auto_retention_control_last_sync_error = None
+        if seq > self._auto_retention_control_applied_seq:
+            self._apply_auto_retention_control_state_locked(
+                state, count_transition=True, startup=False
+            )
+        return state
+
     def _auto_retention_control_payload_locked(
         self,
         *,
@@ -2852,6 +3281,8 @@ class AuditLog:
             "last_resumed_at": self.auto_retention_last_resumed_at,
             "pauses": self.auto_retention_pauses,
             "resumes": self.auto_retention_resumes,
+            "control_shared": self.auto_retention_control_path is not None,
+            "control_sequence": self._auto_retention_control_applied_seq,
             "next_run_at": self._auto_retention_next_run_at,
             "next_delay_seconds": self._auto_retention_next_delay_seconds,
             "backoff_active": self._auto_retention_backoff_active,
@@ -2882,6 +3313,47 @@ class AuditLog:
                         reason="automatic retention scheduler not running",
                         scheduler_running=False,
                     )
+            if self.auto_retention_control_path is not None:
+                assert self.auto_retention_control_lock_path is not None
+                with _interprocess_lock(self.auto_retention_control_lock_path):
+                    state = self._shared_control_state_for_command_locked()
+                    if state["paused"]:
+                        with self._stats_lock:
+                            data = self._auto_retention_control_payload_locked(
+                                available=True,
+                                changed=False,
+                                reason="already paused",
+                                scheduler_running=True,
+                            )
+                        changed = False
+                    else:
+                        now = utc_now()
+                        new_state = {
+                            "version": 1,
+                            "sequence": int(state["sequence"]) + 1,
+                            "paused": True,
+                            "paused_at": now,
+                            "last_resumed_at": state.get("last_resumed_at"),
+                            "updated_at": now,
+                        }
+                        self._write_auto_retention_control_state_locked(new_state)
+                        self._apply_auto_retention_control_state_locked(
+                            new_state, count_transition=True, startup=False
+                        )
+                        with self._stats_lock:
+                            data = self._auto_retention_control_payload_locked(
+                                available=True,
+                                changed=True,
+                                reason="paused",
+                                scheduler_running=True,
+                            )
+                        changed = True
+                if changed:
+                    logger.info(
+                        "audit auto retention scheduler paused (shared control sequence=%s)",
+                        new_state["sequence"],
+                    )
+                return data
             with self._stats_lock:
                 if self.auto_retention_paused:
                     data = self._auto_retention_control_payload_locked(
@@ -2939,6 +3411,50 @@ class AuditLog:
                         reason="automatic retention scheduler not running",
                         scheduler_running=False,
                     )
+            if self.auto_retention_control_path is not None:
+                assert self.auto_retention_control_lock_path is not None
+                with _interprocess_lock(self.auto_retention_control_lock_path):
+                    state = self._shared_control_state_for_command_locked()
+                    if not state["paused"]:
+                        with self._stats_lock:
+                            data = self._auto_retention_control_payload_locked(
+                                available=True,
+                                changed=False,
+                                reason="not paused",
+                                scheduler_running=True,
+                            )
+                        changed = False
+                    else:
+                        now = utc_now()
+                        new_state = {
+                            "version": 1,
+                            "sequence": int(state["sequence"]) + 1,
+                            "paused": False,
+                            "paused_at": None,
+                            "last_resumed_at": now,
+                            "updated_at": now,
+                        }
+                        self._write_auto_retention_control_state_locked(new_state)
+                        self._apply_auto_retention_control_state_locked(
+                            new_state, count_transition=True, startup=False
+                        )
+                        with self._stats_lock:
+                            data = self._auto_retention_control_payload_locked(
+                                available=True,
+                                changed=True,
+                                reason="resumed",
+                                scheduler_running=True,
+                            )
+                        changed = True
+                if changed:
+                    logger.info(
+                        "audit auto retention scheduler resumed (shared control sequence=%s): "
+                        "next_delay_seconds=%s backoff_active=%s",
+                        new_state["sequence"],
+                        data.get("next_delay_seconds"),
+                        data.get("backoff_active"),
+                    )
+                return data
             with self._stats_lock:
                 was_paused = self.auto_retention_paused
                 if not was_paused:
@@ -2988,28 +3504,40 @@ class AuditLog:
         支持运行时暂停/恢复：暂停时线程在条件变量上等待，不执行对账也不触发
         overdue/降级；恢复后按重新调度的截止时间继续。失败后按连续失败次数计算
         指数退避（可由上限截断），成功后退避自动清零；每次调度等待可叠加随机抖动。
+        配置共享控制文件时按短间隔轮询并同步其它进程写入的暂停/恢复状态。
         """
+        shared_control = self.auto_retention_control_path is not None
         while not stop_event.is_set():
+            if shared_control:
+                self._sync_auto_retention_control_from_file()
             with self._auto_retention_cond:
-                while True:
-                    if stop_event.is_set():
-                        return
-                    with self._stats_lock:
-                        paused = self.auto_retention_paused
-                        deadline = self._auto_retention_next_run_monotonic
-                    if paused:
+                if stop_event.is_set():
+                    return
+                with self._stats_lock:
+                    paused = self.auto_retention_paused
+                    deadline = self._auto_retention_next_run_monotonic
+                if paused:
+                    if shared_control:
+                        self._auto_retention_cond.wait(
+                            AUTO_RETENTION_CONTROL_POLL_SECONDS
+                        )
+                    else:
                         self._auto_retention_cond.wait()
-                        continue
-                    if deadline is None:
-                        break
+                    continue
+                if deadline is not None:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    seq = self._auto_retention_control_seq
-                    self._auto_retention_cond.wait(remaining)
-                    if stop_event.is_set():
-                        return
-                    if self._auto_retention_control_seq != seq:
+                    if remaining > 0:
+                        seq = self._auto_retention_control_seq
+                        wait_timeout = (
+                            min(remaining, AUTO_RETENTION_CONTROL_POLL_SECONDS)
+                            if shared_control
+                            else remaining
+                        )
+                        self._auto_retention_cond.wait(wait_timeout)
+                        if stop_event.is_set():
+                            return
+                        if shared_control or self._auto_retention_control_seq != seq:
+                            continue
                         continue
             started_mono = time.monotonic()
             with self._stats_lock:
@@ -3027,6 +3555,8 @@ class AuditLog:
             if stop_event.is_set():
                 break
             with self._auto_retention_lock:
+                if shared_control:
+                    self._sync_auto_retention_control_from_file_locked()
                 with self._stats_lock:
                     paused = self.auto_retention_paused
                 if paused:
@@ -3060,16 +3590,23 @@ class AuditLog:
             with self._stats_lock:
                 self.auto_retention_paused = False
                 self.auto_retention_paused_at = None
+            if self.auto_retention_control_path is not None:
+                self._load_auto_retention_control_state_for_start_locked()
             self._auto_retention_stop = stop_event
             self._auto_retention_thread = thread
-            initial_delay, initial_jitter, initial_backoff = (
-                self._compute_auto_retention_delay()
-            )
-            self._schedule_auto_retention_next_run(
-                initial_delay,
-                jitter_seconds=initial_jitter,
-                backoff_active=initial_backoff,
-            )
+            with self._stats_lock:
+                paused_at_start = self.auto_retention_paused
+            if not paused_at_start:
+                initial_delay, initial_jitter, initial_backoff = (
+                    self._compute_auto_retention_delay()
+                )
+                self._schedule_auto_retention_next_run(
+                    initial_delay,
+                    jitter_seconds=initial_jitter,
+                    backoff_active=initial_backoff,
+                )
+            else:
+                self._clear_auto_retention_next_run()
             with self._stats_lock:
                 self._auto_retention_started = True
                 self.auto_retention_scheduler_started_at = utc_now()
@@ -3089,12 +3626,13 @@ class AuditLog:
         logger.info(
             "audit auto retention scheduler started: interval_seconds=%d "
             "overdue_grace_seconds=%d jitter_seconds=%d backoff_max_seconds=%d "
-            "history_size=%d",
+            "history_size=%d control_shared=%s",
             self.auto_retention_interval_seconds,
             self.auto_retention_overdue_grace_seconds,
             self.auto_retention_jitter_seconds,
             self.auto_retention_backoff_max_seconds,
             self.auto_retention_history_size,
+            self.auto_retention_control_path is not None,
         )
         return True
 

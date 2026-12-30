@@ -514,6 +514,10 @@ def main(argv: list[str] | None = None) -> int:
         and manual_status.get("auto_retention_last_resumed_at") is None
         and manual_status.get("auto_retention_pauses") == 0
         and manual_status.get("auto_retention_resumes") == 0
+        and manual_status.get("auto_retention_control_shared") is True
+        and manual_status.get("auto_retention_control_sequence") == 0
+        and manual_status.get("auto_retention_control_sync_errors") == 0
+        and manual_status.get("auto_retention_control_last_sync_error") is None
         and manual_status.get("auto_retention_lock_timeouts") == 0
         and manual_status.get("auto_retention_last_lock_wait_seconds") is None
         and manual_status.get("auto_retention_last_crypto_lock_wait_seconds") is None
@@ -599,6 +603,9 @@ def main(argv: list[str] | None = None) -> int:
         and "ecommerce_compliance_audit_auto_retention_paused 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_pauses_total 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_resumes_total 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_control_shared 1" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_control_sequence 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_control_sync_errors_total 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_lock_timeouts_total 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds 0.000000" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_last_crypto_lock_wait_seconds 0.000000" in metrics_text

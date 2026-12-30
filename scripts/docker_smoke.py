@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.26.0",
+            "APP_VERSION=0.27.0",
             "-t",
             image,
             ".",
@@ -166,6 +166,8 @@ def start_api(docker: str, port: int, key_dir: Path) -> None:
             "AUDIT_ANCHOR_PATH=/tmp/audit_anchor.json",
             "-e",
             "AUDIT_SIGNING_PRIVATE_KEY_PATH=/run/secrets/audit_signing_private.pem",
+            "-e",
+            "AUDIT_RETENTION_AUTO_CONTROL_PATH=/tmp/audit-auto-control.json",
             "-e",
             "RATE_LIMIT_PER_MINUTE=0",
             "-e",
@@ -268,7 +270,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.26.0", "版本 0.26.0")
+        assert_true(health["service_version"] == "0.27.0", "版本 0.27.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -434,6 +436,10 @@ def main() -> int:
             and audit_status["auto_retention_last_resumed_at"] is None
             and audit_status["auto_retention_pauses"] == 0
             and audit_status["auto_retention_resumes"] == 0
+            and audit_status["auto_retention_control_shared"] is True
+            and audit_status["auto_retention_control_sequence"] == 0
+            and audit_status["auto_retention_control_sync_errors"] == 0
+            and audit_status["auto_retention_control_last_sync_error"] is None
             and audit_status["auto_retention_lock_timeouts"] == 0
             and audit_status["auto_retention_last_lock_wait_seconds"] is None
             and audit_status["auto_retention_last_crypto_lock_wait_seconds"] is None
@@ -613,6 +619,9 @@ def main() -> int:
             and "ecommerce_compliance_audit_auto_retention_paused 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_pauses_total 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_resumes_total 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_control_shared 1" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_control_sequence 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_control_sync_errors_total 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_lock_timeouts_total 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds 0.000000" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_last_crypto_lock_wait_seconds 0.000000" in metrics_text
@@ -1357,7 +1366,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.26.0", "MCP 版本 0.26.0")
+            assert_true(mcp_ready["service_version"] == "0.27.0", "MCP 版本 0.27.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

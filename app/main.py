@@ -164,6 +164,7 @@ async def lifespan(app: FastAPI):
         "audit_retention_auto_jitter_seconds=%d "
         "audit_retention_auto_backoff_max_seconds=%d "
         "audit_retention_auto_history_size=%d "
+        "audit_retention_auto_control_shared=%s "
         "audit_retention_manifest=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
@@ -192,6 +193,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.auto_retention_jitter_seconds,
         app.state.audit.auto_retention_backoff_max_seconds,
         app.state.audit.auto_retention_history_size,
+        app.state.audit.auto_retention_control_path is not None,
         bool(
             app.state.audit.retention_manifest_path is not None
             and app.state.audit.retention_manifest_path.exists()
@@ -445,6 +447,10 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "auto_retention_paused": False,
         "auto_retention_pauses": 0,
         "auto_retention_resumes": 0,
+        "auto_retention_control_shared": False,
+        "auto_retention_control_sequence": 0,
+        "auto_retention_control_sync_errors": 0,
+        "auto_retention_control_last_sync_error": None,
         "auto_retention_scheduler_running": False,
         "auto_retention_scheduler_degraded": False,
         "auto_retention_overdue": False,
@@ -672,6 +678,15 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_auto_retention_resumes_total Runtime resumes of the automatic retention scheduler in this process.",
         "# TYPE ecommerce_compliance_audit_auto_retention_resumes_total counter",
         f"ecommerce_compliance_audit_auto_retention_resumes_total {int(audit_status.get('auto_retention_resumes', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_control_shared Whether pause/resume control state is shared through a persisted control file.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_control_shared gauge",
+        f"ecommerce_compliance_audit_auto_retention_control_shared {int(bool(audit_status.get('auto_retention_control_shared', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_control_sequence Last shared pause/resume control state sequence applied by this process.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_control_sequence gauge",
+        f"ecommerce_compliance_audit_auto_retention_control_sequence {int(audit_status.get('auto_retention_control_sequence', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_control_sync_errors_total Failed shared pause/resume control state sync attempts in this process.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_control_sync_errors_total counter",
+        f"ecommerce_compliance_audit_auto_retention_control_sync_errors_total {int(audit_status.get('auto_retention_control_sync_errors', 0) or 0)}",
         "# HELP ecommerce_compliance_audit_auto_retention_lock_timeout_seconds Configured maximum seconds the automatic retention scheduler waits for the audit lock before timing out (0 disables).",
         "# TYPE ecommerce_compliance_audit_auto_retention_lock_timeout_seconds gauge",
         f"ecommerce_compliance_audit_auto_retention_lock_timeout_seconds {int(audit_status.get('auto_retention_lock_timeout_seconds', 0) or 0)}",
@@ -1054,7 +1069,10 @@ async def audit_retention_auto_pause(request: Request) -> Any:
     if entry is not None and entry.role != "admin":
         return error_response(1005, "forbidden", status_code=403)
     audit: AuditLog = request.app.state.audit
-    data = audit.pause_auto_retention_scheduler()
+    try:
+        data = audit.pause_auto_retention_scheduler()
+    except AuditRetentionError as exc:
+        return error_response(1010, str(exc), status_code=503)
     if data.get("available") is not True:
         return error_response(
             1011,
@@ -1075,7 +1093,10 @@ async def audit_retention_auto_resume(request: Request) -> Any:
     if entry is not None and entry.role != "admin":
         return error_response(1005, "forbidden", status_code=403)
     audit: AuditLog = request.app.state.audit
-    data = audit.resume_auto_retention_scheduler()
+    try:
+        data = audit.resume_auto_retention_scheduler()
+    except AuditRetentionError as exc:
+        return error_response(1010, str(exc), status_code=503)
     if data.get("available") is not True:
         return error_response(
             1011,
