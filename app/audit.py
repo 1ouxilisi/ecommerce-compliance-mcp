@@ -25,12 +25,15 @@ fsync 失败时回滚本次未同步的追加并计入写入失败（失败关�
 运行时保留对账（与手动对账共用跨进程文件锁），记录 `auto_retention_*` 状态并在失败时降级健康检查。
 可选配置 `AUDIT_RETENTION_AUTO_OVERDUE_GRACE_SECONDS`（默认 300 秒）后，自动调度线程记录最近周期开始时间、
 最近耗时与下一周期截止时间；线程停止或下一周期超过截止时间加宽限期仍未完成时标记调度退化并降级健康检查。
+可选配置 `AUDIT_RETENTION_AUTO_LOCK_TIMEOUT_SECONDS`（默认 30 秒，0 禁用）限制自动对账等待跨进程文件锁的时间，
+超时记为本轮失败并累计 `auto_retention_lock_timeouts`，后台线程在下一周期继续重试。
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import hmac
 import json
@@ -76,12 +79,18 @@ class AuditRetentionError(RuntimeError):
     """启动期审计保留策略对账/裁剪失败：拒绝在未收敛的保留状态上继续服务。"""
 
 
+class AuditLockTimeoutError(AuditRetentionError):
+    """自动对账等待跨进程审计文件锁超时：本轮失败并等待下一周期重试。"""
+
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 GENESIS_HASH = "0" * 64
 MAX_VERIFY_ERRORS = 20
 DEFAULT_AUDIT_MIN_FREE_BYTES = 64 * 1024 * 1024
 DEFAULT_AUTO_RETENTION_OVERDUE_GRACE_SECONDS = 300
+DEFAULT_AUTO_RETENTION_LOCK_TIMEOUT_SECONDS = 30
+_LOCK_BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
 
 
 def _parse_nonnegative_int(raw: str | None) -> int:
@@ -152,29 +161,70 @@ def _path_lock(path: Path) -> threading.Lock:
 
 
 @contextmanager
-def _interprocess_lock(lock_path: Path) -> Iterator[None]:
-    """对旁路锁文件加排他锁；同一进程内由 _path_lock 串行，跨进程由 OS 文件锁串行。"""
+def _interprocess_lock(
+    lock_path: Path, *, timeout_seconds: float | None = None
+) -> Iterator[None]:
+    """对旁路锁文件加排他锁；同一进程内由 _path_lock 串行，跨进程由 OS 文件锁串行。
+
+    ``timeout_seconds`` 为 ``None`` 时保持阻塞等待；为数字时非阻塞轮询并在超时后抛出
+    :class:`AuditLockTimeoutError`（``0`` 表示仅立即尝试一次）。
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_path.open("a+b")
     try:
         if os.name == "nt":
-            handle.seek(0)
-            if handle.read(1) == b"":
+            # 不能 read 锁文件：其他进程持有 msvcrt 排他锁时读取会直接 EACCES。
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
                 handle.write(b"\0")
                 handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
+
+            def _try_lock() -> bool:
+                handle.seek(0)
+                try:
+                    # 始终非阻塞尝试，由外层按阻塞/超时语义统一轮询。
+                    # msvcrt 的 LK_LOCK 只重试约 10 秒后会抛 EDEADLK，不能保证无限阻塞等待。
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    return True
+                except OSError as exc:
+                    if exc.errno in _LOCK_BUSY_ERRNOS:
+                        return False
+                    raise
+
+            def _unlock() -> None:
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
+            def _try_lock() -> bool:
+                try:
+                    mode = fcntl.LOCK_EX if timeout_seconds is None else fcntl.LOCK_EX | fcntl.LOCK_NB
+                    fcntl.flock(handle.fileno(), mode)
+                    return True
+                except OSError as exc:
+                    if timeout_seconds is not None and exc.errno in _LOCK_BUSY_ERRNOS:
+                        return False
+                    raise
+
+            def _unlock() -> None:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+        if timeout_seconds is None:
+            while not _try_lock():
+                time.sleep(0.05)
+        else:
+            timeout = max(0.0, float(timeout_seconds))
+            deadline = time.monotonic() + timeout
+            while not _try_lock():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AuditLockTimeoutError(
+                        f"audit retention lock wait timed out after {timeout:g}s"
+                    )
+                time.sleep(min(0.05, remaining))
+        try:
+            yield
+        finally:
+            _unlock()
     finally:
         handle.close()
 
@@ -459,6 +509,7 @@ class AuditLog:
         retention_max_age_seconds: int | None = None,
         retention_auto_interval_seconds: int | None = None,
         retention_auto_overdue_grace_seconds: int | None = None,
+        retention_auto_lock_timeout_seconds: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -491,6 +542,17 @@ class AuditLog:
                 retention_auto_overdue_grace_seconds = _parse_nonnegative_int(raw_grace)
         self.auto_retention_overdue_grace_seconds = max(
             0, int(retention_auto_overdue_grace_seconds)
+        )
+        if retention_auto_lock_timeout_seconds is None:
+            raw_lock_timeout = os.getenv("AUDIT_RETENTION_AUTO_LOCK_TIMEOUT_SECONDS")
+            if raw_lock_timeout is None or not raw_lock_timeout.strip():
+                retention_auto_lock_timeout_seconds = (
+                    DEFAULT_AUTO_RETENTION_LOCK_TIMEOUT_SECONDS
+                )
+            else:
+                retention_auto_lock_timeout_seconds = _parse_nonnegative_int(raw_lock_timeout)
+        self.auto_retention_lock_timeout_seconds = max(
+            0, int(retention_auto_lock_timeout_seconds)
         )
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
@@ -537,6 +599,8 @@ class AuditLog:
         self.auto_retention_scheduler_started_at: str | None = None
         self.auto_retention_last_started_at: str | None = None
         self.auto_retention_last_duration_seconds: float | None = None
+        self.auto_retention_lock_timeouts = 0
+        self.auto_retention_last_lock_wait_seconds: float | None = None
         self._auto_retention_next_run_at: str | None = None
         self._auto_retention_next_run_monotonic: float | None = None
         self._auto_retention_started = False
@@ -1153,6 +1217,8 @@ class AuditLog:
             auto_retention_scheduler_started_at = self.auto_retention_scheduler_started_at
             auto_retention_last_started_at = self.auto_retention_last_started_at
             auto_retention_last_duration_seconds = self.auto_retention_last_duration_seconds
+            auto_retention_lock_timeouts = self.auto_retention_lock_timeouts
+            auto_retention_last_lock_wait_seconds = self.auto_retention_last_lock_wait_seconds
             auto_retention_next_run_at = self._auto_retention_next_run_at
             auto_retention_next_run_monotonic = self._auto_retention_next_run_monotonic
             auto_retention_started = self._auto_retention_started
@@ -1297,6 +1363,9 @@ class AuditLog:
             "auto_retention_overdue_grace_seconds": self.auto_retention_overdue_grace_seconds,
             "auto_retention_last_started_at": auto_retention_last_started_at,
             "auto_retention_last_duration_seconds": auto_retention_last_duration_seconds,
+            "auto_retention_lock_timeout_seconds": self.auto_retention_lock_timeout_seconds,
+            "auto_retention_lock_timeouts": auto_retention_lock_timeouts,
+            "auto_retention_last_lock_wait_seconds": auto_retention_last_lock_wait_seconds,
             "auto_retention_next_run_at": auto_retention_next_run_at,
             "auto_retention_runs": auto_retention_runs,
             "auto_retention_failures": auto_retention_failures,
@@ -2269,6 +2338,7 @@ class AuditLog:
                 "pruned_segment_names": [],
                 "before_plan": None,
                 "after_plan": None,
+                "lock_wait_seconds": None,
             }
 
         def _manifest_signature() -> tuple[int, int, int] | None:
@@ -2286,7 +2356,12 @@ class AuditLog:
             before_bytes = self.retention_pruned_bytes
         manifest_before = _manifest_signature()
 
-        def _record_failure(message: str) -> None:
+        def _record_failure(
+            message: str,
+            *,
+            lock_timed_out: bool = False,
+            lock_wait_seconds: float | None = None,
+        ) -> None:
             manifest_updated = _manifest_signature() != manifest_before
             with self._stats_lock:
                 pruned_segments = self.retention_pruned_segments - before_segments
@@ -2304,6 +2379,12 @@ class AuditLog:
                 self.auto_retention_manifest_updated = manifest_updated
                 if manifest_updated:
                     self.auto_retention_manifest_updates += 1
+                if lock_timed_out:
+                    self.auto_retention_lock_timeouts += 1
+                if lock_wait_seconds is not None:
+                    self.auto_retention_last_lock_wait_seconds = round(
+                        max(0.0, float(lock_wait_seconds)), 6
+                    )
                 self.auto_retention_error = message
 
         if self.retention_error:
@@ -2317,10 +2398,22 @@ class AuditLog:
             logger.error("audit auto retention reconcile failed: %s", message)
             raise AuditRetentionError(message)
 
+        lock_timeout = (
+            float(self.auto_retention_lock_timeout_seconds)
+            if self.auto_retention_lock_timeout_seconds > 0
+            else None
+        )
+        lock_wait_started = time.monotonic()
+        lock_wait_seconds: float | None = None
         try:
             with self._crypto_lock:
                 with self._lock:
-                    with _interprocess_lock(self._lock_path):
+                    with _interprocess_lock(
+                        self._lock_path, timeout_seconds=lock_timeout
+                    ):
+                        lock_wait_seconds = round(
+                            max(0.0, time.monotonic() - lock_wait_started), 6
+                        )
                         before_plan = self._retention_plan_locked(
                             retention_segments=self.retention_segments,
                             retention_max_bytes=self.retention_max_bytes,
@@ -2338,7 +2431,15 @@ class AuditLog:
                         )
         except Exception as exc:
             message = str(exc)
-            _record_failure(message)
+            if lock_wait_seconds is None:
+                lock_wait_seconds = round(
+                    max(0.0, time.monotonic() - lock_wait_started), 6
+                )
+            _record_failure(
+                message,
+                lock_timed_out=isinstance(exc, AuditLockTimeoutError),
+                lock_wait_seconds=lock_wait_seconds,
+            )
             logger.error("audit auto retention reconcile failed: %s", message)
             if isinstance(exc, AuditRetentionError):
                 raise
@@ -2360,6 +2461,7 @@ class AuditLog:
             self.auto_retention_manifest_updated = manifest_updated
             if manifest_updated:
                 self.auto_retention_manifest_updates += 1
+            self.auto_retention_last_lock_wait_seconds = lock_wait_seconds
             self.auto_retention_error = None
         result = {
             "checked_at": checked_at,
@@ -2373,6 +2475,7 @@ class AuditLog:
             "pruned_segment_names": list(before_plan.get("prune_segments") or []),
             "before_plan": before_plan,
             "after_plan": after_plan,
+            "lock_wait_seconds": lock_wait_seconds,
         }
         logger.info(
             "audit auto retention reconciled: changed=%s manifest_updated=%s "

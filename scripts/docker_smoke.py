@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.21.0",
+            "APP_VERSION=0.22.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.21.0", "版本 0.21.0")
+        assert_true(health["service_version"] == "0.22.0", "版本 0.22.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -418,6 +418,9 @@ def main() -> int:
             and audit_status["auto_retention_scheduler_started_at"] is None
             and audit_status["auto_retention_overdue"] is False
             and audit_status["auto_retention_overdue_grace_seconds"] == 300
+            and audit_status["auto_retention_lock_timeout_seconds"] == 30
+            and audit_status["auto_retention_lock_timeouts"] == 0
+            and audit_status["auto_retention_last_lock_wait_seconds"] is None
             and audit_status["auto_retention_last_started_at"] is None
             and audit_status["auto_retention_last_duration_seconds"] is None
             and audit_status["auto_retention_next_run_at"] is None
@@ -565,6 +568,9 @@ def main() -> int:
             and "ecommerce_compliance_audit_auto_retention_scheduler_degraded 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_overdue 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_overdue_grace_seconds 300" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_lock_timeout_seconds 30" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_lock_timeouts_total 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds 0.000000" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_last_duration_seconds 0.000000" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_runs_total 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_failures_total 0" in metrics_text
@@ -1304,7 +1310,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.21.0", "MCP 版本 0.21.0")
+            assert_true(mcp_ready["service_version"] == "0.22.0", "MCP 版本 0.22.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

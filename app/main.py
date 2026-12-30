@@ -160,6 +160,7 @@ async def lifespan(app: FastAPI):
         "audit_retention_segments=%d audit_retention_max_bytes=%d "
         "audit_retention_max_age_seconds=%d audit_retention_auto_interval_seconds=%d "
         "audit_retention_auto_overdue_grace_seconds=%d "
+        "audit_retention_auto_lock_timeout_seconds=%d "
         "audit_retention_manifest=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
@@ -184,6 +185,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.retention_max_age_seconds,
         app.state.audit.auto_retention_interval_seconds,
         app.state.audit.auto_retention_overdue_grace_seconds,
+        app.state.audit.auto_retention_lock_timeout_seconds,
         bool(
             app.state.audit.retention_manifest_path is not None
             and app.state.audit.retention_manifest_path.exists()
@@ -429,6 +431,9 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "auto_retention_overdue": False,
         "auto_retention_overdue_grace_seconds": 0,
         "auto_retention_last_duration_seconds": 0.0,
+        "auto_retention_lock_timeout_seconds": 0,
+        "auto_retention_lock_timeouts": 0,
+        "auto_retention_last_lock_wait_seconds": 0.0,
         "auto_retention_runs": 0,
         "auto_retention_failures": 0,
         "auto_retention_consecutive_failures": 0,
@@ -612,6 +617,15 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_auto_retention_last_duration_seconds Duration of the most recent automatic retention reconciliation cycle in seconds (0 if none).",
         "# TYPE ecommerce_compliance_audit_auto_retention_last_duration_seconds gauge",
         f"ecommerce_compliance_audit_auto_retention_last_duration_seconds {float(audit_status.get('auto_retention_last_duration_seconds') or 0.0):.6f}",
+        "# HELP ecommerce_compliance_audit_auto_retention_lock_timeout_seconds Configured maximum seconds the automatic retention scheduler waits for the audit lock before timing out (0 disables).",
+        "# TYPE ecommerce_compliance_audit_auto_retention_lock_timeout_seconds gauge",
+        f"ecommerce_compliance_audit_auto_retention_lock_timeout_seconds {int(audit_status.get('auto_retention_lock_timeout_seconds', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_lock_timeouts_total Automatic retention cycles that timed out waiting for the audit lock.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_lock_timeouts_total counter",
+        f"ecommerce_compliance_audit_auto_retention_lock_timeouts_total {int(audit_status.get('auto_retention_lock_timeouts', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds Seconds spent waiting for audit locks in the most recent automatic retention cycle (0 if none).",
+        "# TYPE ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds gauge",
+        f"ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds {float(audit_status.get('auto_retention_last_lock_wait_seconds') or 0.0):.6f}",
         "# HELP ecommerce_compliance_audit_auto_retention_runs_total Automatic audit retention reconciliation attempts in this process.",
         "# TYPE ecommerce_compliance_audit_auto_retention_runs_total counter",
         f"ecommerce_compliance_audit_auto_retention_runs_total {int(audit_status.get('auto_retention_runs', 0) or 0)}",

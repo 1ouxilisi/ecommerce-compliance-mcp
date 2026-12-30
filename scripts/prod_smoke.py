@@ -498,6 +498,9 @@ def main(argv: list[str] | None = None) -> int:
         and manual_status.get("auto_retention_scheduler_started_at") is None
         and manual_status.get("auto_retention_overdue") is False
         and manual_status.get("auto_retention_overdue_grace_seconds") == 300
+        and manual_status.get("auto_retention_lock_timeout_seconds") == 30
+        and manual_status.get("auto_retention_lock_timeouts") == 0
+        and manual_status.get("auto_retention_last_lock_wait_seconds") is None
         and manual_status.get("auto_retention_last_started_at") is None
         and manual_status.get("auto_retention_last_duration_seconds") is None
         and manual_status.get("auto_retention_next_run_at") is None
@@ -538,6 +541,9 @@ def main(argv: list[str] | None = None) -> int:
         and "ecommerce_compliance_audit_auto_retention_scheduler_degraded 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_overdue 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_overdue_grace_seconds 300" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_lock_timeout_seconds 30" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_lock_timeouts_total 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds 0.000000" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_last_duration_seconds 0.000000" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_runs_total 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_failures_total 0" in metrics_text

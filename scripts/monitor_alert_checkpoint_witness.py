@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - script execution fallback
     import monitor_alert_receiver as receiver
     import transparency_log_monitor as monitor
 
-SERVICE_VERSION = "0.21.0"
+SERVICE_VERSION = "0.22.0"
 WITNESS_STATE_VERSION = 1
 WITNESS_STATE_TYPE = "frame_pilot_monitor_alert_checkpoint_witness_state"
 DEFAULT_LISTEN = "127.0.0.1:18448"

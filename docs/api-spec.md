@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.21.0
+# 电商直播话术合规校验服务 · 接口契约 v0.22.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -1062,6 +1062,16 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 - 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_scheduler_degraded`、`ecommerce_compliance_audit_auto_retention_overdue`、`ecommerce_compliance_audit_auto_retention_overdue_grace_seconds`、`ecommerce_compliance_audit_auto_retention_last_duration_seconds`（无周期记录时为 `0.000000`）；原有 10 个自动对账指标保持兼容。
 - 边界：`overdue` 判定使用进程单调时钟，不受系统墙钟前跳影响；`next_run_at` 为写入截止时间时按墙钟换算的 UTC 展示值，仅用于观测；`grace_seconds=0` 时周期进入执行即触发 `overdue`（严格模式）。生产默认 `AUDIT_RETENTION_AUTO_INTERVAL_SECONDS=0` 时 `expected=false`、`degraded=false`，不改变既有健康行为；不替代外部监控告警，调度器阻塞本身仍依赖调用方/探针读取健康状态发现。`status()`/`health()` 中的吊销列表刷新为非阻塞（拿不到 `_crypto_lock` 时跳过本轮刷新），避免自动对账线程持锁阻塞在文件锁或慢 I/O 上时连带卡住 `/healthz`、`/readyz` 与 `/api/v1/audit/status`，确保看门狗退化可被观测。
 
+### 5.67 自动对账有界锁等待与锁竞争观测（v0.22.0）
+
+`AUDIT_RETENTION_AUTO_LOCK_TIMEOUT_SECONDS`（v0.22.0 新增，非负整数秒，默认 `30`；空值按 `30`，非法值按 `0` 处理；`0` 禁用超时、保持无限等待）；不新增 HTTP 端点。
+
+- 适用范围：仅自动对账路径 `AuditLog.auto_reconcile_retention()` 使用有界锁等待；手动对账 `reconcile_retention()`、启动收敛 `run_startup_retention()`、审计追加/轮转/锚点更新/校验等路径保持原有阻塞锁语义不变。
+- 行为：`timeout_seconds>0` 时，自动对账以非阻塞方式轮询等待审计 `.lock` 跨进程文件锁（POSIX `fcntl.flock(LOCK_EX|LOCK_NB)`、Windows `msvcrt.locking(LK_NBLCK)`，轮询间隔不超过 50ms），等待超过配置秒数仍未取得锁则抛出 `AuditLockTimeoutError`（`AuditRetentionError` 子类，错误文本 `audit retention lock wait timed out after {timeout:g}s`）。超时记为本轮自动对账失败：`auto_retention_runs`/`auto_retention_failures`/`auto_retention_consecutive_failures` 递增、`auto_retention_error` 记录超时文本、`auto_retention_lock_timeouts` 递增，`/healthz` 降级、`/readyz` 返回 503；后台调度线程捕获 `AuditRetentionError` 后继续等待下一周期重试，锁释放后的下一周期成功对账清零 `auto_retention_consecutive_failures` 与 `auto_retention_error` 并恢复健康，累计 `auto_retention_lock_timeouts` 与 `auto_retention_failures` 保留。`timeout_seconds=0` 时自动对账不启用超时，保持阻塞等待；其他路径在 Windows 也统一为非阻塞轮询等待（50ms），确保阻塞语义不因 `msvcrt.LK_LOCK` 约 10 秒后抛 `EDEADLK` 而中断。
+- 状态字段：`/api/v1/audit/status` 新增 `auto_retention_lock_timeout_seconds`（当前配置值）、`auto_retention_lock_timeouts`（本进程自动对账锁等待超时累计次数）、`auto_retention_last_lock_wait_seconds`（最近一次自动对账尝试等待内置锁与跨进程文件锁的总耗时，6 位小数；首次尝试前或仅发生 `retention_error`/审计未启用等早期失败时为 `null`，超时失败也记录实际等待耗时）。`auto_reconcile_retention()` 成功返回结构新增 `lock_wait_seconds`（6 位小数；旧字段保持兼容）。
+- 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_lock_timeout_seconds`（gauge，当前配置值，无周期记录时为 `0`）、`ecommerce_compliance_audit_auto_retention_lock_timeouts_total`（counter）、`ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds`（gauge，无记录时为 `0.000000`）；原有自动对账与看门狗指标保持兼容。
+- 边界：锁等待耗时包含等待进程内 `_crypto_lock`/实例锁与跨进程审计文件锁的时间，不包含对账读写本身耗时；超时后本轮不会修改保留清单或裁剪归档段；超时失败与看门狗退化相互独立（周期在超时后正常返回并进入下一轮等待时 `overdue=false`、`scheduler_degraded=false`，但仍因 `auto_retention_error` 触发健康降级）；若锁超时配置大于调度周期 + 宽限期，等待期间看门狗仍可能先报告 `overdue=true`/`scheduler_degraded=true`；不替代外部监控告警。
+
 ## 6. 错误码约定
 
 | code | HTTP | 说明 |
@@ -1094,6 +1104,7 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.22.0` 自动对账有界锁等待与锁竞争观测：新增 `AUDIT_RETENTION_AUTO_LOCK_TIMEOUT_SECONDS`（非负整数秒，默认 `30`，`0` 禁用超时），仅自动对账路径以非阻塞轮询等待跨进程审计文件锁，超时抛 `AuditLockTimeoutError`（`AuditRetentionError` 子类）并计入自动对账失败、`auto_retention_lock_timeouts` 递增，`/healthz` 降级、`/readyz` 503，下一周期成功对账自动恢复；`/api/v1/audit/status` 新增 `auto_retention_lock_timeout_seconds`、`auto_retention_lock_timeouts`、`auto_retention_last_lock_wait_seconds`，`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_lock_timeout_seconds`、`ecommerce_compliance_audit_auto_retention_lock_timeouts_total`、`ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds`；手动对账、启动收敛、审计写入等路径保持阻塞锁语义；检测规则、REST/MCP 业务字段、签名保留清单格式与审计链哈希格式保持不变。
 - `v0.21.0` 审计保留自动调度健康看门狗与运行时观测：新增 `AUDIT_RETENTION_AUTO_OVERDUE_GRACE_SECONDS`（非负整数秒，默认 `300`），自动调度线程记录 `scheduler_started_at`/`last_started_at`/`last_duration_seconds`/`next_run_at`，并在预期运行但线程停止或超过截止时间 + 宽限期仍未完成周期时置 `auto_retention_scheduler_degraded=true`，`/healthz` 降级、`/readyz` 503，恢复后自动恢复；`/api/v1/audit/status` 新增 8 个状态字段，`/metrics` 新增 4 个指标；检测规则、REST/MCP 业务字段、签名保留清单格式与审计链哈希格式保持不变。
 - `v0.20.0` 审计保留周期自动对账：新增 `AUDIT_RETENTION_AUTO_INTERVAL_SECONDS`（非负整数秒，默认 `0` 关闭），API 与 MCP 启动后台守护线程按周期调用 `AuditLog.auto_reconcile_retention()`，复用跨进程文件锁与签名清单/裁剪逻辑，无变更时幂等且不触碰 `manual_retention_*` 统计；失败记录 `auto_retention_error` 并累加连续失败计数、使 `/healthz` 降级与 `/readyz` 503，下一周期成功自动恢复；`/api/v1/audit/status` 新增 `auto_retention_*` 字段，`/metrics` 新增 10 个 `ecommerce_compliance_audit_auto_retention_*` 指标；检测规则、REST/MCP 业务字段与审计链哈希格式保持不变。
 - `v0.19.0` 运行时审计保留对账：新增 `AuditLog.reconcile_retention()` 与管理端 `POST /api/v1/audit/retention/reconcile`（仅 `admin`，不写审计、不占限流配额），按当前配置立即写入/升级签名保留清单并裁剪超限归档段与未登记残留孤儿段，返回前后保留计划及 `changed`/`manifest_updated`/`pruned_segments`/`pruned_bytes`/`pruned_segment_names`；无变更时幂等且清单字节与 mtime 不变；保留清单无效/配置非法/审计未启用/对账失败返回 HTTP 503 / code `1010` 并记录 `manual_retention_error`（`/healthz` 降级、`/readyz` 503，下一次成功对账恢复）；`/api/v1/audit/status` 新增 `manual_retention_*` 字段，`/metrics` 新增 4 个 `ecommerce_compliance_audit_manual_retention_*` 指标；检测规则、REST/MCP 业务字段与审计链哈希格式保持不变。
