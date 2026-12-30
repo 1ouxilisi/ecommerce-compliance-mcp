@@ -26,7 +26,7 @@ COPY --chown=app:app app ./app
 COPY --chown=app:app rules ./rules
 
 # 版本号放在依赖安装与业务代码复制之后，避免仅版本变更导致 pip 依赖层缓存失效
-ARG APP_VERSION=0.31.0
+ARG APP_VERSION=0.32.0
 LABEL org.opencontainers.image.title="ecommerce-compliance-mcp" \
       org.opencontainers.image.description="电商直播话术合规校验 REST API 与 MCP 服务" \
       org.opencontainers.image.version="${APP_VERSION}" \

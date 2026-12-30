@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """从已验证的控制状态外部见证文件导出只读钉住检查点（v0.31.0）。
 
+用于首次创建或一次性导出检查点；已有只读钉住检查点的单调推进请使用
+``scripts/advance_control_witness_pin.py``（v0.32.0），它会校验现有钉住与见证一致性并拒绝回退。
+
 钉住文件（`AUDIT_RETENTION_AUTO_CONTROL_WITNESS_PIN_PATH`）是一份只读 JSON，
 记录见证历史中某一完整前缀的末条 `history_seq`、`sequence` 与 `entry_hash`。
 把它放到服务账号无法改写的挂载（例如宿主机只读文件或受保护目录）后，即使

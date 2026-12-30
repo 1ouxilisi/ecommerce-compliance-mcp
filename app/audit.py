@@ -1819,6 +1819,15 @@ class AuditLog:
             "auto_retention_control_witness_pin_entries": (
                 auto_retention_control_witness_pin_entries
             ),
+            "auto_retention_control_witness_pin_lag_entries": (
+                max(
+                    0,
+                    auto_retention_control_anchor_entries
+                    - auto_retention_control_witness_pin_entries,
+                )
+                if auto_retention_control_witness_pin_entries > 0
+                else 0
+            ),
             "auto_retention_scheduler_started_at": auto_retention_scheduler_started_at,
             "auto_retention_overdue": auto_overdue,
             "auto_retention_overdue_grace_seconds": self.auto_retention_overdue_grace_seconds,
@@ -4314,6 +4323,15 @@ class AuditLog:
             "control_witness_pin_hash": self._auto_retention_control_witness_pin_hash,
             "control_witness_pin_entries": (
                 self._auto_retention_control_witness_pin_entries
+            ),
+            "control_witness_pin_lag_entries": (
+                max(
+                    0,
+                    self._auto_retention_control_anchor_entries
+                    - self._auto_retention_control_witness_pin_entries,
+                )
+                if self._auto_retention_control_witness_pin_entries > 0
+                else 0
             ),
             "next_run_at": self._auto_retention_next_run_at,
             "next_delay_seconds": self._auto_retention_next_delay_seconds,

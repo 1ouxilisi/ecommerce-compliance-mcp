@@ -89,7 +89,7 @@ except ImportError:  # pragma: no cover - script execution fallback
     import external_anchor as anchor
     import transparency_log_monitor as monitor
 
-SERVICE_VERSION = "0.31.0"
+SERVICE_VERSION = "0.32.0"
 RECEIVER_LEDGER_RECORD_VERSION = 1
 RECEIVER_LEDGER_RECORD_TYPE = "frame_pilot_monitor_alert_receiver_ledger_record"
 RECEIPT_VERSION = 1

@@ -1,0 +1,139 @@
+{
+  "version": "0.32.0",
+  "generated_at": "2026-12-30T15:26:04Z",
+  "passed": true,
+  "passed_count": 26,
+  "total_count": 26,
+  "checks": [
+    {
+      "name": "production_stack_v0_32_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.32.0 mcp_image=ecommerce-compliance-mcp:0.32.0-mcp"
+    },
+    {
+      "name": "production_witness_separate_named_volume",
+      "passed": true,
+      "detail": "mounts={'/witness': 'ecommerce-compliance-mcp-prod_audit_witness', '/data': 'ecommerce-compliance-mcp-prod_audit_data'}"
+    },
+    {
+      "name": "production_witness_defaults",
+      "passed": true,
+      "detail": "auto_retention_control_sequence=0 auto_retention_control_anchor_sequence=0 auto_retention_control_anchor_entries=0 auto_retention_control_witness_sequence=0 auto_retention_control_witness_entries=0 auto_retention_control_last_sync_error=None"
+    },
+    {
+      "name": "production_control_disabled_conflict_and_noop",
+      "passed": true,
+      "detail": "pause=409/automatic retention scheduler not enabled resume=409/automatic retention scheduler not enabled seq=14337->14337"
+    },
+    {
+      "name": "temp_a_b_startup_witness_defaults",
+      "passed": true,
+      "detail": "a:auto_retention_control_sequence=0 auto_retention_control_anchor_sequence=0 auto_retention_control_anchor_entries=0 auto_retention_control_witness_sequence=0 auto_retention_control_witness_entries=0 auto_retention_control_last_sync_error=None | b:auto_retention_control_sequence=0 auto_retention_control_anchor_sequence=0 auto_retention_control_anchor_entries=0 auto_retention_control_witness_sequence=0 auto_retention_control_witness_entries=0 auto_retention_control_last_sync_error=None"
+    },
+    {
+      "name": "temp_a_b_first_runs_no_control_anchor_witness_files",
+      "passed": true,
+      "detail": "runs_a=2 runs_b=1 seq=12/12"
+    },
+    {
+      "name": "temp_a_pause_writes_state_anchor_witness_sequence1",
+      "passed": true,
+      "detail": "state_seq=1 anchor_seq=1 witness_entries=1"
+    },
+    {
+      "name": "temp_b_observes_pause_and_witness_blocks_cycles",
+      "passed": true,
+      "detail": "b:auto_retention_control_sequence=1 auto_retention_control_anchor_sequence=1 auto_retention_control_anchor_entries=1 auto_retention_control_witness_sequence=1 auto_retention_control_witness_entries=1 auto_retention_control_last_sync_error=None runs=3/1"
+    },
+    {
+      "name": "temp_a_restart_restores_pause_and_witness",
+      "passed": true,
+      "detail": "auto_retention_control_sequence=1 auto_retention_control_anchor_sequence=1 auto_retention_control_anchor_entries=1 auto_retention_control_witness_sequence=1 auto_retention_control_witness_entries=1 auto_retention_control_last_sync_error=None"
+    },
+    {
+      "name": "temp_b_resume_writes_linked_anchor_and_witness_sequence2",
+      "passed": true,
+      "detail": "resume_witness_seq=2 witness_entries=2 runs_b=2 runs_a2=1"
+    },
+    {
+      "name": "temp_whole_chain_rollback_detected_by_witness",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness invalid: anchor chain (1 entries) shorter than witness (2 entries)"
+    },
+    {
+      "name": "temp_witness_tamper_detected_and_fail_closed",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness mismatch: entry 2 differs from anchor chain"
+    },
+    {
+      "name": "temp_witness_missing_detected_and_fail_closed",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness invalid: witness missing"
+    },
+    {
+      "name": "temp_anchor_missing_witness_present_detected",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness invalid: anchor missing while witness present"
+    },
+    {
+      "name": "temp_witness_readonly_write_failure_rolls_back_all_files",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness write failed: [Errno 30] Read-only file system: '/witness/audit-auto-control.witness.jsonl' state_same=True anchor_same=True witness_same=True"
+    },
+    {
+      "name": "temp_witness_lag_prefix_accepted_and_backfilled_on_next_write",
+      "passed": true,
+      "detail": "lag_witness_entries=1 -> after=3 cmd=200/0"
+    },
+    {
+      "name": "temp_export_readonly_pin_from_witness_prefix_sequence2",
+      "passed": true,
+      "detail": "rc=0 pin={'version': 1, 'history_seq': 2, 'sequence': 2, 'entry_hash': '29552cba72fdccfaac594761ee05f6dbdcfcecffd943a3447dbffadf87365558', 'pinned_at': '2026-12-30T15:25:43.893Z'}"
+    },
+    {
+      "name": "temp_d_reads_shared_state_with_readonly_pin_sequence2",
+      "passed": true,
+      "detail": "d0:auto_retention_control_sequence=3 auto_retention_control_anchor_sequence=3 auto_retention_control_anchor_entries=3 auto_retention_control_witness_sequence=3 auto_retention_control_witness_entries=3 auto_retention_control_last_sync_error=None pin_seq=2"
+    },
+    {
+      "name": "temp_d_resume_with_readonly_pin_writes_sequence4_29_fields",
+      "passed": true,
+      "detail": "resume=200/0 seq=4 pin_bytes_same=True"
+    },
+    {
+      "name": "temp_three_file_rollback_below_pin_fail_closed_and_startup_refused",
+      "passed": true,
+      "detail": "startup_rc=3 out_has=True cmd=503/1010 msg=automatic retention control state witness pin invalid: anchor chain (1 entries) shorter than pinned checkpoint (2 entries) state_same=True anchor_same=True witness_same=True pin_same=True seq=4 aentries=4 wentries=1 pin_cfg=True pin_seq=2 pin_hash=29552cba72fdccfaac594761ee05f6dbdcfcecffd943a3447dbffadf87365558 pin_entries=2 sync=2 err=automatic retention control state witness pin invalid: anchor chain (1 entries) shorter than pinned checkpoint (2 entries)"
+    },
+    {
+      "name": "temp_pin_tamper_mismatch_fail_closed_and_stats_retained",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness pin invalid: pinned checkpoint mismatch at entry 2"
+    },
+    {
+      "name": "temp_pin_missing_fail_closed_and_files_unchanged",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state witness pin invalid: pin missing"
+    },
+    {
+      "name": "temp_advance_cli_monotonic_idempotent_rejects_regression_mismatch_symlink",
+      "passed": true,
+      "detail": "missing=1 create=0 idem=0 adv=0 mismatch=1 symlink=1 self=1 regress=1 pin3=0 idem3=0 regress3=1 min=1"
+    },
+    {
+      "name": "temp_advance_pin_hot_reloads_lag_1_then_0_in_running_container",
+      "passed": true,
+      "detail": "d3_pin=3/1 d4_pin=4/0"
+    },
+    {
+      "name": "temp_d_pause_with_advanced_pin_writes_sequence5_29_fields_lag1",
+      "passed": true,
+      "detail": "pause=200/0 seq=5 pin=4 lag=1"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=942ea6b14cbccf25 health=ok seq=14337->14337"
+    }
+  ]
+}

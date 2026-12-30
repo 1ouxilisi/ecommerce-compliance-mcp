@@ -1,4 +1,4 @@
-"""v0.31.0 共享控制状态外部只读见证钉住检查点与整链回滚强检出测试。"""
+"""v0.31.0–v0.32.0 只读见证钉住检查点、整链回滚检出、单调推进与滞后观测测试。"""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ RESUME_URL = "/api/v1/audit/retention/auto/resume"
 HMAC_KEY = "retention-control-witness-pin-secret"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_control_witness_pin.py"
+ADVANCE_SCRIPT = REPO_ROOT / "scripts" / "advance_control_witness_pin.py"
 
 
 @pytest.fixture(autouse=True)
@@ -169,6 +170,16 @@ def _export_pin(witness_path: Path, pin_path: Path) -> subprocess.CompletedProce
     )
 
 
+def _advance_pin(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(ADVANCE_SCRIPT), *args],
+        cwd=str(REPO_ROOT),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
 def _read_entries(path: Path) -> list[dict]:
     return [
         json.loads(line)
@@ -246,11 +257,12 @@ def test_control_witness_pin_config_helper_and_rollback(
         assert paused["changed"] is True
         assert paused["control_sequence"] == 1
         assert paused["control_witness_entries"] == 1
-        assert len(paused) == 28
+        assert len(paused) == 29
         assert paused["control_witness_pin_configured"] is False
         assert paused["control_witness_pin_sequence"] == 0
         assert paused["control_witness_pin_hash"] is None
         assert paused["control_witness_pin_entries"] == 0
+        assert paused["control_witness_pin_lag_entries"] == 0
         state1 = _snapshot(control_path)
         anchor1 = _snapshot(anchor_path)
         witness1 = _snapshot(witness_path)
@@ -303,6 +315,7 @@ def test_control_witness_pin_config_helper_and_rollback(
         assert initial["auto_retention_control_witness_pin_sequence"] == 2
         assert initial["auto_retention_control_witness_pin_hash"] == entry2["entry_hash"]
         assert initial["auto_retention_control_witness_pin_entries"] == 2
+        assert initial["auto_retention_control_witness_pin_lag_entries"] == 0
         assert initial["auto_retention_control_last_sync_error"] is None
         assert pin_path.read_bytes() == pin_bytes
 
@@ -314,7 +327,8 @@ def test_control_witness_pin_config_helper_and_rollback(
         assert paused3["control_witness_pin_sequence"] == 2
         assert paused3["control_witness_pin_hash"] == entry2["entry_hash"]
         assert paused3["control_witness_pin_entries"] == 2
-        assert len(paused3) == 28
+        assert paused3["control_witness_pin_lag_entries"] == 1
+        assert len(paused3) == 29
         assert pin_path.read_bytes() == pin_bytes
         state3 = _snapshot(control_path)
         anchor3 = _snapshot(anchor_path)
@@ -413,6 +427,7 @@ def test_control_witness_pin_config_helper_and_rollback(
         assert final["auto_retention_control_witness_pin_entries"] == 1
         assert final["auto_retention_control_witness_pin_sequence"] == 1
         assert final["auto_retention_control_witness_pin_hash"] == entry1["entry_hash"]
+        assert final["auto_retention_control_witness_pin_lag_entries"] == 2
     finally:
         assert verifier.stop_auto_retention_scheduler() is True
 
@@ -480,6 +495,7 @@ def test_control_witness_pin_api_metrics_three_file_rollback(
         assert initial["auto_retention_control_witness_pin_sequence"] == 2
         assert initial["auto_retention_control_witness_pin_hash"] == entry2["entry_hash"]
         assert initial["auto_retention_control_witness_pin_entries"] == 2
+        assert initial["auto_retention_control_witness_pin_lag_entries"] == 0
         assert initial["auto_retention_control_last_sync_error"] is None
         metrics = client.get("/metrics", headers=admin_headers).text
         assert (
@@ -494,12 +510,16 @@ def test_control_witness_pin_api_metrics_three_file_rollback(
             "ecommerce_compliance_audit_auto_retention_control_witness_pin_entries 2"
             in metrics
         )
+        assert (
+            "ecommerce_compliance_audit_auto_retention_control_witness_pin_lag_entries 0"
+            in metrics
+        )
         assert pin_path.read_bytes() == original_pin
 
         paused_resp = client.post(PAUSE_URL, headers=admin_headers)
         assert paused_resp.status_code == 200
         paused = paused_resp.json()["data"]
-        assert len(paused) == 28
+        assert len(paused) == 29
         assert paused["control_sequence"] == 3
         assert paused["control_witness_sequence"] == 3
         assert paused["control_witness_entries"] == 3
@@ -507,6 +527,7 @@ def test_control_witness_pin_api_metrics_three_file_rollback(
         assert paused["control_witness_pin_sequence"] == 2
         assert paused["control_witness_pin_hash"] == entry2["entry_hash"]
         assert paused["control_witness_pin_entries"] == 2
+        assert paused["control_witness_pin_lag_entries"] == 1
         assert pin_path.read_bytes() == original_pin
         state3 = _snapshot(control_path)
         anchor3 = _snapshot(anchor_path)
@@ -556,3 +577,183 @@ def test_control_witness_pin_api_metrics_three_file_rollback(
         recovered = client.get(STATUS_URL, headers=admin_headers).json()["data"]
         assert recovered["auto_retention_control_last_sync_error"] is None
         assert recovered["records_written"] == 0
+
+
+def test_advance_control_witness_pin_monotonic_idempotent_and_lag_hot_reload(
+    tmp_path: Path,
+) -> None:
+    _seed_segments(tmp_path)
+    control_path = tmp_path / "audit-auto-control.json"
+    anchor_path = tmp_path / "audit-auto-control.anchor.jsonl"
+    witness_path = tmp_path / "separate-witness" / "audit-auto-control.witness.jsonl"
+    pin_path = tmp_path / "protected-pin" / "audit-auto-control.witness.pin.json"
+    priv = _private_pem()
+    bootstrap = _make_audit(
+        tmp_path,
+        control_path=control_path,
+        anchor_path=anchor_path,
+        witness_path=witness_path,
+        retention_segments=2,
+        auto_interval=1,
+        signing_private_key_pem=priv,
+    )
+    assert bootstrap.start_auto_retention_scheduler() is True
+    try:
+        assert bootstrap.pause_auto_retention_scheduler()["changed"] is True
+        assert bootstrap.resume_auto_retention_scheduler()["changed"] is True
+        entries = _read_entries(witness_path)
+        assert len(entries) == 2
+        entry1, entry2 = entries
+    finally:
+        assert bootstrap.stop_auto_retention_scheduler() is True
+
+    # 首次创建必须显式 --allow-create。
+    missing = _advance_pin("--witness", str(witness_path), "--pin", str(pin_path))
+    assert missing.returncode == 1
+    assert "pass --allow-create" in missing.stderr
+    assert pin_path.exists() is False
+
+    # 可选前缀导出（--history-seq 1），并验证同目标幂等不改写字节。
+    created = _advance_pin(
+        "--witness",
+        str(witness_path),
+        "--pin",
+        str(pin_path),
+        "--allow-create",
+        "--history-seq",
+        "1",
+    )
+    assert created.returncode == 0, created.stderr
+    pin1 = json.loads(pin_path.read_text(encoding="utf-8"))
+    assert pin1["history_seq"] == 1
+    assert pin1["sequence"] == 1
+    assert pin1["entry_hash"] == entry1["entry_hash"]
+    assert pin1["pinned_at"].endswith("Z")
+    bytes1 = pin_path.read_bytes()
+    same = _advance_pin(
+        "--witness", str(witness_path), "--pin", str(pin_path), "--history-seq", "1"
+    )
+    assert same.returncode == 0, same.stderr
+    assert pin_path.read_bytes() == bytes1
+
+    # 推进会替换检查点到更新条目。
+    advanced = _advance_pin("--witness", str(witness_path), "--pin", str(pin_path))
+    assert advanced.returncode == 0, advanced.stderr
+    pin2 = json.loads(pin_path.read_text(encoding="utf-8"))
+    assert pin2["history_seq"] == 2
+    assert pin2["sequence"] == 2
+    assert pin2["entry_hash"] == entry2["entry_hash"]
+    bytes2 = pin_path.read_bytes()
+    assert bytes2 != bytes1
+
+    # 回退到更早历史、min-history-seq 超目标、负锁超时均拒绝且不改写文件。
+    regressed = _advance_pin(
+        "--witness", str(witness_path), "--pin", str(pin_path), "--history-seq", "1"
+    )
+    assert regressed.returncode == 1
+    assert "refusing to regress pin" in regressed.stderr
+    assert pin_path.read_bytes() == bytes2
+    too_new = _advance_pin(
+        "--witness", str(witness_path), "--pin", str(pin_path), "--min-history-seq", "3"
+    )
+    assert too_new.returncode == 1
+    assert "--min-history-seq 3 exceeds witness entries 2" in too_new.stderr
+    assert pin_path.read_bytes() == bytes2
+    below_min_missing = tmp_path / "below-min-pin.json"
+    below_min = _advance_pin(
+        "--witness",
+        str(witness_path),
+        "--pin",
+        str(below_min_missing),
+        "--allow-create",
+        "--history-seq",
+        "1",
+        "--min-history-seq",
+        "2",
+    )
+    assert below_min.returncode == 1
+    assert "is lower than --min-history-seq 2" in below_min.stderr
+    assert below_min_missing.exists() is False
+    bad_timeout = _advance_pin(
+        "--witness",
+        str(witness_path),
+        "--pin",
+        str(pin_path),
+        "--lock-timeout",
+        "-1",
+    )
+    assert bad_timeout.returncode == 1
+    assert "lock timeout must be a non-negative finite number" in bad_timeout.stderr
+    assert pin_path.read_bytes() == bytes2
+
+    # 既有检查点损坏或不匹配见证前缀时拒绝覆盖。
+    malformed = tmp_path / "malformed-pin.json"
+    malformed.write_text("{bad json", encoding="utf-8")
+    malformed_before = malformed.read_bytes()
+    bad = _advance_pin(
+        "--witness", str(witness_path), "--pin", str(malformed), "--allow-create"
+    )
+    assert bad.returncode == 1
+    assert "existing pin malformed JSON" in bad.stderr
+    assert malformed.read_bytes() == malformed_before
+    mismatched = tmp_path / "mismatched-pin.json"
+    mismatched.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "history_seq": 1,
+                "sequence": 1,
+                "entry_hash": "0" * 64,
+                "pinned_at": "2026-12-30T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    mismatched_before = mismatched.read_bytes()
+    mismatch = _advance_pin(
+        "--witness", str(witness_path), "--pin", str(mismatched), "--allow-create"
+    )
+    assert mismatch.returncode == 1
+    assert "existing pin does not match witness at entry 1" in mismatch.stderr
+    assert mismatched.read_bytes() == mismatched_before
+
+    # 服务加载 pin2 后推进到 seq3 产生滞后 1；原子推进 pin 到 seq3 后热更新归零。
+    verifier = _make_audit(
+        tmp_path,
+        control_path=control_path,
+        anchor_path=anchor_path,
+        witness_path=witness_path,
+        pin_path=pin_path,
+        retention_segments=2,
+        auto_interval=1,
+        signing_private_key_pem=priv,
+    )
+    assert verifier.start_auto_retention_scheduler() is True
+    try:
+        initial = verifier.status()
+        assert initial["auto_retention_control_witness_pin_sequence"] == 2
+        assert initial["auto_retention_control_witness_pin_lag_entries"] == 0
+        paused3 = verifier.pause_auto_retention_scheduler()
+        assert len(paused3) == 29
+        assert paused3["control_sequence"] == 3
+        assert paused3["control_witness_pin_entries"] == 2
+        assert paused3["control_witness_pin_lag_entries"] == 1
+        lagging = verifier.status()
+        assert lagging["auto_retention_control_witness_pin_lag_entries"] == 1
+        assert lagging["auto_retention_control_last_sync_error"] is None
+
+        advanced3 = _advance_pin(
+            "--witness", str(witness_path), "--pin", str(pin_path)
+        )
+        assert advanced3.returncode == 0, advanced3.stderr
+        pin3 = json.loads(pin_path.read_text(encoding="utf-8"))
+        assert pin3["history_seq"] == 3
+        assert pin3["sequence"] == 3
+        assert pin_path.read_bytes() != bytes2
+        hot = verifier.status()
+        assert hot["auto_retention_control_last_sync_error"] is None
+        assert hot["auto_retention_control_witness_pin_sequence"] == 3
+        assert hot["auto_retention_control_witness_pin_entries"] == 3
+        assert hot["auto_retention_control_witness_pin_lag_entries"] == 0
+    finally:
+        assert verifier.stop_auto_retention_scheduler() is True

@@ -289,11 +289,12 @@ def test_control_witness_lag_combined_rollback_tamper_and_missing(
         assert paused["control_witness_configured"] is True
         assert paused["control_witness_sequence"] == 1
         assert paused["control_witness_entries"] == 1
-        assert len(paused) == 28
+        assert len(paused) == 29
         assert paused["control_witness_pin_configured"] is False
         assert paused["control_witness_pin_sequence"] == 0
         assert paused["control_witness_pin_hash"] is None
         assert paused["control_witness_pin_entries"] == 0
+        assert paused["control_witness_pin_lag_entries"] == 0
         state1_text = control_path.read_text(encoding="utf-8")
         state1 = json.loads(state1_text)
         anchor1 = _read_entries(anchor_path)
@@ -530,7 +531,7 @@ def test_control_witness_config_api_metrics_rollback_and_write_failure(
         paused_resp = client.post(PAUSE_URL, headers=admin_headers)
         assert paused_resp.status_code == 200
         paused = paused_resp.json()["data"]
-        assert len(paused) == 28
+        assert len(paused) == 29
         assert paused["control_anchor_configured"] is True
         assert paused["control_witness_configured"] is True
         assert paused["control_witness_sequence"] == 1
@@ -565,7 +566,7 @@ def test_control_witness_config_api_metrics_rollback_and_write_failure(
         resumed_resp = client.post(RESUME_URL, headers=admin_headers)
         assert resumed_resp.status_code == 200
         resumed = resumed_resp.json()["data"]
-        assert len(resumed) == 28
+        assert len(resumed) == 29
         assert resumed["control_sequence"] == 2
         assert resumed["control_witness_sequence"] == 2
         assert resumed["control_witness_entries"] == 2
