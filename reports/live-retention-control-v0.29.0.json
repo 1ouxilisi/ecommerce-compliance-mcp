@@ -1,0 +1,89 @@
+{
+  "version": "0.29.0",
+  "generated_at": "2026-12-30T07:47:11Z",
+  "passed": true,
+  "passed_count": 16,
+  "total_count": 16,
+  "checks": [
+    {
+      "name": "production_stack_v0_29_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.29.0 mcp_image=ecommerce-compliance-mcp:0.29.0-mcp"
+    },
+    {
+      "name": "production_anchor_defaults",
+      "passed": true,
+      "detail": "shared=True seq=0 anchor_seq=0 entries=0"
+    },
+    {
+      "name": "production_control_disabled_conflict_and_noop",
+      "passed": true,
+      "detail": "pause=409/automatic retention scheduler not enabled resume=409/automatic retention scheduler not enabled seq=12833->12833"
+    },
+    {
+      "name": "temp_a_b_startup_anchor_defaults",
+      "passed": true,
+      "detail": "a_seq=0 b_seq=0 a_anchor_entries=0"
+    },
+    {
+      "name": "temp_a_b_first_success_runs_and_manifest",
+      "passed": true,
+      "detail": "runs_a=2 runs_b=1 seq=12/12"
+    },
+    {
+      "name": "temp_a_pause_writes_state_and_anchor_sequence1",
+      "passed": true,
+      "detail": "state_seq=1 anchor_seq=1 entry_hash=76fcbf7d1bb82c47"
+    },
+    {
+      "name": "temp_b_observes_pause_and_anchor_blocks_cycles",
+      "passed": true,
+      "detail": "b_seq=1 b_anchor_seq=1 runs=3/1"
+    },
+    {
+      "name": "temp_a_restart_restores_persisted_pause_and_verifies_anchor",
+      "passed": true,
+      "detail": "paused=True seq=1 anchor_seq=1 runs=0"
+    },
+    {
+      "name": "temp_b_resume_writes_linked_anchor_sequence2_and_both_run",
+      "passed": true,
+      "detail": "resume_anchor_seq=2 chain_len=2 runs_b=2 runs_a2=1"
+    },
+    {
+      "name": "temp_anchor_tamper_entry_hash_fail_closed_and_restore",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state anchor invalid: entry hash mismatch at line 2"
+    },
+    {
+      "name": "temp_anchor_signature_tamper_fail_closed_and_restore",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state anchor invalid: signature invalid"
+    },
+    {
+      "name": "temp_state_rollback_only_detected_and_fail_closed",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state anchor mismatch: state sequence 1 != anchor sequence 2 state_unchanged=True"
+    },
+    {
+      "name": "temp_anchor_truncation_detected_and_fail_closed",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state anchor mismatch: state sequence 2 != anchor sequence 1"
+    },
+    {
+      "name": "temp_anchor_missing_fail_closed_and_restore",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state anchor invalid: anchor missing"
+    },
+    {
+      "name": "temp_state_missing_anchor_present_fail_closed_and_restore",
+      "passed": true,
+      "detail": "cmd=503/1010 msg=automatic retention control state invalid: state file missing while anchor present"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=a07f8b52fe7459ae health=ok seq=12833->12833"
+    }
+  ]
+}

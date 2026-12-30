@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.28.0
+# 电商直播话术合规校验服务 · 接口契约 v0.29.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -20,7 +20,7 @@
 - 审计目录项落盘耐久：`AUDIT_FSYNC=1` 时在 POSIX 平台对审计父目录（追加/轮转后）、锚点父目录（`os.replace` 后）与锚点历史父目录（追加后）执行 `fsync`，固化新建、重命名与原子替换产生的目录项；Windows 开发环境自动跳过；失败按写入/锚点失败关闭并自动恢复
 - 运行时审计保留对账：`POST /api/v1/audit/retention/reconcile`（v0.19.0 新增）按当前配置立即执行一次保留对账（写/升级签名清单、裁剪超限归档段与残留孤儿段），仅 `admin` 可调用，不写审计记录、不占限流配额；失败返回 HTTP 503 / code `1010` 并使 `/healthz` 降级、`/readyz` 503，下一次成功对账恢复
 - 审计保留周期自动对账：`AUDIT_RETENTION_AUTO_INTERVAL_SECONDS`（非负整数秒，默认 `0` 关闭）大于 0 时，API 与 MCP 启动后由后台守护线程按周期执行与手动对账相同的保留对账；失败记录 `auto_retention_error` 并使 `/healthz` 降级、`/readyz` 503，下一周期成功自动恢复；多进程部署通过审计 `.lock` 跨进程文件锁串行且幂等
-- 自动对账调度运行时暂停/恢复：`POST /api/v1/audit/retention/auto/pause` 与 `POST /api/v1/audit/retention/auto/resume`（v0.26.0 新增）仅 `admin` 可调用，不写审计、不占限流配额；暂停清空下一周期截止时间并保留调度线程，`auto_retention_scheduler_running=true`、`auto_retention_paused=true`，看门狗不误报 `overdue`/`scheduler_degraded`；恢复按当前连续失败退避与抖动重新计算下一周期并唤醒等待；未启用自动调度或调度线程未运行时返回 HTTP 409 / code `1011`；v0.28.0 新增可选 `AUDIT_RETENTION_AUTO_CONTROL_PATH`，配置后多进程共享持久化暂停/恢复状态、重启恢复持久化暂停态、序号防回滚，状态损坏/缺失/回滚/写失败返回 HTTP 503 / code `1010`（未配置时保持进程内行为）
+- 自动对账调度运行时暂停/恢复：`POST /api/v1/audit/retention/auto/pause` 与 `POST /api/v1/audit/retention/auto/resume`（v0.26.0 新增）仅 `admin` 可调用，不写审计、不占限流配额；暂停清空下一周期截止时间并保留调度线程，`auto_retention_scheduler_running=true`、`auto_retention_paused=true`，看门狗不误报 `overdue`/`scheduler_degraded`；恢复按当前连续失败退避与抖动重新计算下一周期并唤醒等待；未启用自动调度或调度线程未运行时返回 HTTP 409 / code `1011`；v0.28.0 新增可选 `AUDIT_RETENTION_AUTO_CONTROL_PATH`，配置后多进程共享持久化暂停/恢复状态、重启恢复持久化暂停态、序号防回滚，状态损坏/缺失/回滚/写失败返回 HTTP 503 / code `1010`（未配置时保持进程内行为）；v0.29.0 新增可选 `AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH` 追加式单调锚链，绑定控制序号与状态哈希，检出仅替换/回滚状态文件、锚链截短/替换/篡改/缺失并失败关闭（HTTP 503 / code `1010`）
 - 指标：`GET /metrics` 暴露请求总数、5xx 错误、按状态码响应计数 `ecommerce_compliance_http_responses_total{status}`、in-flight、延迟直方图、审计状态指标、限流指标（`ecommerce_compliance_rate_limit_backend_info{backend}`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_rejections_total`、`ecommerce_compliance_rate_limit_store_errors_total`）与 API Key 存储指标（`ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_source_info{source}`、`ecommerce_compliance_auth_file_configured`、`ecommerce_compliance_auth_keys`、`ecommerce_compliance_auth_active_keys`、`ecommerce_compliance_auth_expired_keys`、`ecommerce_compliance_auth_reloads_total`、`ecommerce_compliance_auth_reload_errors_total`、`ecommerce_compliance_auth_store_errors_total`）；鉴权规则与 `/metrics` 原有约定一致
 
 请求体：
@@ -1140,6 +1140,17 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 - 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_control_signature_required`（gauge）与 `ecommerce_compliance_audit_auto_retention_control_signed`（gauge）；原共享控制指标保持兼容。
 - 边界：签名保护控制状态内容完整性、签名者身份、轮换与吊销；v0.27.0 的进程内序号防回滚仍只基于文件内 `sequence` 与本进程已应用序号，整份旧签名状态在进程重启后回放仍需外部单调锚/WORM 补充，不在本版范围内；签名配置缺失/损坏时按既有审计签名错误失败关闭；未配置 Ed25519 时保持 v0.27.0 行为；不改变检测规则、REST/MCP 业务字段、对账锁语义、保留清单与审计链哈希格式。
 
+### 5.74 共享控制状态追加式单调锚链与回滚检出（v0.29.0）
+
+新增可选环境变量 `AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH`（去空格后空值表示关闭，默认保持 v0.28.0 行为；`docker-compose.yml` 与 `docker-compose.prod.yml` 默认 `/data/audit-auto-control.anchor.jsonl`，API/MCP 共享 `/data` 卷；必须与 `AUDIT_RETENTION_AUTO_CONTROL_PATH` 同时配置，仅配置锚路径时配置错误并失败关闭）。锚链路径不得与控制状态文件、控制状态锁文件、审计日志、保留清单、锚点或锚点历史路径冲突，冲突时初始化抛 `ValueError` 拒绝启动或标记配置错误失败关闭。
+
+- 锚链格式：每行一个 JSON 对象，依次含 `version=1`、`history_seq`（从 1 逐条 +1）、`prev_hash`（首条为 64 个 `0`，后续为前一条 `entry_hash`）、`sequence`（控制状态序号，逐条 +1）、`state_sha256`（对应控制状态规范 JSON 的 SHA-256）、`recorded_at`、`entry_hash`（对除 `entry_hash` 与签名字段外全部字段的规范 JSON 计算 SHA-256）；配置任一 Ed25519 签名私钥、信任公钥/信任库或吊销列表时，每条锚点追加 `signature_algorithm="ed25519"`、`key_id`、`public_key`、`signature`，复用与 v0.28.0 控制状态相同的签名/轮换/吊销规则，验签失败报 `automatic retention control state anchor invalid: ...`。
+- 写入：每次暂停/恢复实际切换状态时，在原子替换控制状态文件成功后以 `flush` + `fsync` + 目录 `fsync` 追加一条锚点，锚点序号必须等于上一锚点序号 + 1；锚点追加失败时回滚截断锚文件并恢复旧状态文件字节，记录同步错误并返回 HTTP 503 / code `1010`，不会留下状态与锚链不一致的已提交状态。
+- 读取与失败关闭：读取、启动加载、后台轮询同步、状态读取与暂停/恢复命令均校验整条锚链的版本、序号连续、前向哈希链接、条目哈希、控制序号、状态哈希（如配置签名则逐条验签），并要求最新锚点序号与状态哈希同当前控制状态完全一致。仅替换/回滚控制状态文件报 `automatic retention control state anchor mismatch: state sequence ... != anchor sequence ...` 或 `state hash differs from latest anchor`；锚链截短使状态领先报 anchor mismatch/state hash differs；锚点被篡改报 `entry hash mismatch`；锚文件缺失报 `anchor missing`；控制状态缺失但锚存在报 `state file missing while anchor present`；锚链语法/断链/版本/序号错误报 `automatic retention control state anchor invalid: ...`。失败时暂停/恢复端点返回 HTTP 503 / code `1010` 且不覆盖文件、不改变本地状态，启动加载失败拒绝启动调度，后台同步失败仅记录错误，修复有效且一致的链后自动恢复并更新锚点统计。
+- 响应与状态字段：暂停/恢复成功响应在 v0.28.0 的 17 个字段基础上新增 `control_anchor_configured`、`control_anchor_sequence`、`control_anchor_hash`（最近一次已验证锚点序号与最新条目哈希，未配置为 `false`/`0`/`null`），共 20 个字段。`/api/v1/audit/status` 新增 `auto_retention_control_anchor_configured`、`auto_retention_control_anchor_sequence`、`auto_retention_control_anchor_hash`、`auto_retention_control_anchor_entries`（已验证锚链条目数）。
+- 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_control_anchor_configured`（gauge）、`ecommerce_compliance_audit_auto_retention_control_anchor_sequence`（gauge）、`ecommerce_compliance_audit_auto_retention_control_anchor_entries`（gauge）；原共享控制与签名指标保持兼容。
+- 边界：本地追加式锚链可检出仅替换/回滚控制状态文件、锚链截短/前缀替换/条目篡改/缺失，以及状态文件与锚链不同步；若攻击者同时把控制状态文件与整份锚链回滚到同一旧前缀，本地文件无法自行发现，需将锚链存放在只追加/只读介质（WORM）或把最新锚点序号/哈希抄送到外部见证/监控。锚链只保护暂停/恢复控制状态，不替代审计链锚点；未配置锚路径时保持 v0.28.0 行为；不改变检测规则、REST/MCP 业务字段、对账锁语义、保留清单与审计链哈希格式。
+
 ## 6. 错误码约定
 
 | code | HTTP | 说明 |
@@ -1154,7 +1165,7 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 | 1007 | 413 | 请求体超过 `MAX_REQUEST_BYTES` 上限（HTTP 层直接拒绝） |
 | 1008 | 503 | 限流存储不可用（SQLite 数据库异常或关闭），拒绝请求 |
 | 1009 | 503 | API Key 存储不可用（`API_KEYS_FILE` 缺失、不可读、文件变更中或校验失败），认证失败关闭 |
-| 1010 | 503 | 运行时审计保留对账失败（`AuditRetentionError`：保留清单无效、配置非法、审计未启用或对账执行失败）或共享暂停控制状态损坏/缺失/回滚/写失败/签名无效（v0.27.0/v0.28.0）；手动对账失败时 `/healthz` 降级、`/readyz` 503，下一次成功对账恢复 |
+| 1010 | 503 | 运行时审计保留对账失败（`AuditRetentionError`：保留清单无效、配置非法、审计未启用或对账执行失败）或共享暂停控制状态损坏/缺失/回滚/写失败/签名无效/锚链缺失/不一致/篡改（v0.27.0–v0.29.0）；手动对账失败时 `/healthz` 降级、`/readyz` 503，下一次成功对账恢复 |
 | 1011 | 409 | 自动对账调度暂停/恢复冲突：自动调度未启用（间隔为 0、未配置审计路径或审计未启用）或调度线程未运行；不改变状态与健康检查 |
 | 5000 | 500 | 服务内部错误 |
 
@@ -1173,6 +1184,7 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.29.0` 共享控制状态追加式单调锚链与回滚检出：新增可选 `AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH`（Compose 默认 `/data/audit-auto-control.anchor.jsonl`，必须与 `AUDIT_RETENTION_AUTO_CONTROL_PATH` 同配），每次暂停/恢复写状态后追加一条 JSONL 锚点，绑定控制序号、状态规范 JSON SHA-256、前一锚点哈希并在配置 Ed25519 时逐条签名；读取/启动/同步/控制命令校验整条锚链与最新锚点一致性，检出仅替换/回滚状态文件、锚链截短/替换/篡改/缺失并失败关闭（HTTP 503 / code `1010`，启动拒绝调度，写锚失败回滚状态与锚文件）；暂停/恢复响应新增 `control_anchor_configured`/`control_anchor_sequence`/`control_anchor_hash`（共 20 字段），状态新增 `auto_retention_control_anchor_configured`/`auto_retention_control_anchor_sequence`/`auto_retention_control_anchor_hash`/`auto_retention_control_anchor_entries`，指标新增 `ecommerce_compliance_audit_auto_retention_control_anchor_configured`/`_sequence`/`_entries`；本地锚链不能发现状态与整份锚链被一起回滚到同一旧前缀，需 WORM/外部见证补充；未配置锚路径时保持 v0.28.0 行为，检测规则、REST/MCP 业务字段、调度、保留清单与审计链格式不变。
 - `v0.28.0` 共享控制状态 Ed25519 签名与密钥轮换/吊销：配置 Ed25519 审计签名、信任公钥或吊销列表时，`AUDIT_RETENTION_AUTO_CONTROL_PATH` 状态文件必须携带 `signature_algorithm=ed25519`/`key_id`/`public_key`/`signature`，写入前按当前密钥签名，读取/启动/同步/控制命令均验签并覆盖字段篡改、缺签名、未知签名者、公钥不符与已吊销密钥失败关闭（控制命令 HTTP 503 / code `1010`，启动拒绝调度）；支持当前密钥与轮换信任公钥验证、只读验证进程加载但无写私钥时拒写；暂停/恢复响应新增 `control_signature_required`/`control_signed`/`control_signature_key_id`（共 17 字段），状态新增 `auto_retention_control_signature_required`/`auto_retention_control_signed`/`auto_retention_control_signature_key_id`，指标新增 `ecommerce_compliance_audit_auto_retention_control_signature_required` 与 `ecommerce_compliance_audit_auto_retention_control_signed`；未配置 Ed25519 时保持 v0.27.0 行为，检测规则、REST/MCP 业务字段、调度抖动/退避、运行历史、看门狗、锁超时预算、签名保留清单与审计链格式保持不变。
 - `v0.27.0` 自动对账控制状态持久化与跨进程同步：新增可选 `AUDIT_RETENTION_AUTO_CONTROL_PATH`（默认关闭，Compose 默认 `/data/audit-auto-control.json`），状态文件带 `version`/`sequence`/`paused`/`paused_at`/`last_resumed_at`/`updated_at`，原子写 + fsync + 目录 fsync，同目录 `.lock` 跨进程串行；多进程共享暂停/恢复、重启恢复持久化暂停态、约 `0.25s` 轮询同步；损坏/非法/缺失/回滚/写失败控制命令返回 HTTP 503 / code `1010`（启动加载失败拒绝启动调度），记录同步错误并保持本地状态；暂停/恢复响应新增 `control_shared`/`control_sequence`（共 14 字段），状态新增 `auto_retention_control_shared`/`auto_retention_control_sequence`/`auto_retention_control_sync_errors`/`auto_retention_control_last_sync_error`，指标新增 `control_shared`/`control_sequence`/`control_sync_errors_total`；未配置时保持 v0.26.0 行为，检测规则、REST/MCP 业务字段、调度抖动/退避、运行历史、看门狗、锁超时预算、签名保留清单与审计链格式保持不变。
 - `v0.26.0` 自动对账调度运行时暂停/恢复控制：新增管理端 `POST /api/v1/audit/retention/auto/pause` 与 `POST /api/v1/audit/retention/auto/resume`（仅 `admin`，不写审计、不占限流配额），暂停清空下一周期截止时间并保留调度线程，看门狗不误报 `overdue`/降级；恢复按当前退避与抖动重新计算下一周期并唤醒等待；新增 `auto_retention_paused`、`auto_retention_paused_at`、`auto_retention_last_resumed_at`、`auto_retention_pauses`、`auto_retention_resumes` 状态字段与 `ecommerce_compliance_audit_auto_retention_paused`、`pauses_total`、`resumes_total` 指标；未启用或未运行时返回 HTTP 409 / code `1011`；检测规则、REST/MCP 业务字段、调度抖动/退避、运行历史、看门狗、锁超时预算、签名保留清单与审计链格式保持不变。

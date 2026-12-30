@@ -106,6 +106,7 @@ DEFAULT_AUTO_RETENTION_LOCK_TIMEOUT_SECONDS = 30
 DEFAULT_AUTO_RETENTION_HISTORY_SIZE = 20
 MAX_AUTO_RETENTION_HISTORY_SIZE = 200
 AUTO_RETENTION_CONTROL_POLL_SECONDS = 0.25
+_CONTROL_SIGNATURE_FIELDS = ("signature_algorithm", "key_id", "public_key", "signature")
 _LOCK_BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
 
 
@@ -320,6 +321,21 @@ def _compute_entry_hash(entry: dict[str, Any], hmac_key: str = "") -> str:
     if hmac_key:
         return hmac.new(hmac_key.encode("utf-8"), data, hashlib.sha256).hexdigest()
     return hashlib.sha256(data).hexdigest()
+
+
+def _compute_control_state_sha256(state: dict[str, Any]) -> str:
+    canonical = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _compute_control_anchor_entry_hash(entry: dict[str, Any]) -> str:
+    payload = {
+        key: value
+        for key, value in entry.items()
+        if key != "entry_hash" and key not in _CONTROL_SIGNATURE_FIELDS
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _compute_anchor_signature(record: dict[str, Any], hmac_key: str) -> str:
@@ -586,6 +602,7 @@ class AuditLog:
         retention_auto_backoff_max_seconds: int | None = None,
         retention_auto_history_size: int | None = None,
         retention_auto_control_path: str | None = None,
+        retention_auto_control_anchor_path: str | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -669,6 +686,19 @@ class AuditLog:
             if self.auto_retention_control_path is not None
             else None
         )
+        if retention_auto_control_anchor_path is None:
+            retention_auto_control_anchor_path = os.getenv(
+                "AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH", ""
+            )
+        raw_control_anchor_path = str(
+            retention_auto_control_anchor_path or ""
+        ).strip()
+        self.auto_retention_control_anchor_path: Path | None = (
+            Path(raw_control_anchor_path).expanduser()
+            if raw_control_anchor_path
+            else None
+        )
+        self.auto_retention_control_anchor_error: str | None = None
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
         self.retention_error: str | None = None
@@ -746,9 +776,12 @@ class AuditLog:
         self._auto_retention_control_applied_seq = 0
         self._auto_retention_control_signed = False
         self._auto_retention_control_signature_key_id: str | None = None
-        self._auto_retention_control_last_sig: tuple[int, int, int] | None = None
+        self._auto_retention_control_last_sig: Any = None
         self._auto_retention_control_seen = False
         self._auto_retention_control_missing_reported = False
+        self._auto_retention_control_anchor_sequence = 0
+        self._auto_retention_control_anchor_hash: str | None = None
+        self._auto_retention_control_anchor_entries = 0
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -771,11 +804,40 @@ class AuditLog:
                 ("retention manifest path", self.retention_manifest_path),
                 ("audit anchor path", self.anchor_path),
                 ("audit anchor history path", self.anchor_history_path),
+                ("control state anchor path", self.auto_retention_control_anchor_path),
             ):
                 if other is not None and other.resolve() == control_resolved:
                     raise ValueError(
                         f"AUDIT_RETENTION_AUTO_CONTROL_PATH conflicts with {label}"
                     )
+        if self.auto_retention_control_anchor_path is not None:
+            if self.auto_retention_control_path is None:
+                self.auto_retention_control_anchor_error = (
+                    "AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH requires "
+                    "AUDIT_RETENTION_AUTO_CONTROL_PATH"
+                )
+                self.auto_retention_control_anchor_path = None
+            else:
+                try:
+                    anchor_resolved = self.auto_retention_control_anchor_path.resolve()
+                    conflicts: list[str] = []
+                    for label, other in (
+                        ("control state path", self.auto_retention_control_path),
+                        ("control lock path", self.auto_retention_control_lock_path),
+                        ("audit log path", self.path),
+                        ("retention manifest path", self.retention_manifest_path),
+                        ("audit anchor path", self.anchor_path),
+                        ("audit anchor history path", self.anchor_history_path),
+                    ):
+                        if other is not None and other.resolve() == anchor_resolved:
+                            conflicts.append(label)
+                    if conflicts:
+                        self.auto_retention_control_anchor_error = (
+                            "AUDIT_RETENTION_AUTO_CONTROL_ANCHOR_PATH conflicts with "
+                            + ", ".join(conflicts)
+                        )
+                except OSError:
+                    pass
         self.anchor_history_error: str | None = None
         self.fail_closed = (
             bool(fail_closed)
@@ -806,6 +868,13 @@ class AuditLog:
         self.consecutive_failures = 0
         self._misconfigured = False
         self._stats_lock = threading.Lock()
+        if self.auto_retention_control_anchor_error:
+            self._misconfigured = True
+            self._set_last_error(self.auto_retention_control_anchor_error)
+            logger.warning(
+                "audit control state anchor misconfigured: %s",
+                self.auto_retention_control_anchor_error,
+            )
         self._lock = _path_lock(self.path) if self.path is not None else threading.Lock()
         self._crypto_lock = threading.RLock()
         self.signing_key: Ed25519PrivateKey | None = None
@@ -1402,6 +1471,15 @@ class AuditLog:
             auto_retention_control_signature_key_id = (
                 self._auto_retention_control_signature_key_id
             )
+            auto_retention_control_anchor_sequence = (
+                self._auto_retention_control_anchor_sequence
+            )
+            auto_retention_control_anchor_hash = (
+                self._auto_retention_control_anchor_hash
+            )
+            auto_retention_control_anchor_entries = (
+                self._auto_retention_control_anchor_entries
+            )
             auto_retention_recent_runs = [
                 dict(item) for item in reversed(self._auto_retention_history)
             ]
@@ -1564,6 +1642,16 @@ class AuditLog:
             "auto_retention_control_signed": auto_retention_control_signed,
             "auto_retention_control_signature_key_id": (
                 auto_retention_control_signature_key_id
+            ),
+            "auto_retention_control_anchor_configured": (
+                self.auto_retention_control_anchor_path is not None
+            ),
+            "auto_retention_control_anchor_sequence": (
+                auto_retention_control_anchor_sequence
+            ),
+            "auto_retention_control_anchor_hash": auto_retention_control_anchor_hash,
+            "auto_retention_control_anchor_entries": (
+                auto_retention_control_anchor_entries
             ),
             "auto_retention_scheduler_started_at": auto_retention_scheduler_started_at,
             "auto_retention_overdue": auto_overdue,
@@ -2911,13 +2999,16 @@ class AuditLog:
         )
 
     def _sign_auto_retention_control_state_locked(
-        self, state: dict[str, Any]
+        self,
+        state: dict[str, Any],
+        *,
+        label: str = "automatic retention control state",
     ) -> dict[str, Any]:
-        """按当前审计签名配置为共享控制状态附加 Ed25519 签名。"""
+        """按当前审计签名配置为共享控制状态或锚链条目附加 Ed25519 签名。"""
         signed = {
             key: value
             for key, value in state.items()
-            if key not in ("signature_algorithm", "key_id", "public_key", "signature")
+            if key not in _CONTROL_SIGNATURE_FIELDS
         }
         if not self._auto_retention_control_signature_required():
             return signed
@@ -2926,9 +3017,7 @@ class AuditLog:
             or self.signing_key_id is None
             or self.public_key_b64 is None
         ):
-            raise AuditRetentionError(
-                "automatic retention control state signing key unavailable"
-            )
+            raise AuditRetentionError(f"{label} signing key unavailable")
         signed["signature_algorithm"] = "ed25519"
         signed["key_id"] = self.signing_key_id
         signed["public_key"] = self.public_key_b64
@@ -2936,9 +3025,12 @@ class AuditLog:
         return signed
 
     def _verify_auto_retention_control_state_signature_locked(
-        self, state: dict[str, Any]
+        self,
+        state: dict[str, Any],
+        *,
+        label: str = "automatic retention control state",
     ) -> dict[str, Any]:
-        """校验共享控制状态签名，覆盖当前密钥、轮换信任公钥与吊销名单。"""
+        """校验共享控制状态或锚链条目签名，覆盖当前密钥、轮换信任公钥与吊销名单。"""
         signature_algorithm = state.get("signature_algorithm")
         key_id = state.get("key_id")
         public_key = state.get("public_key")
@@ -2950,16 +3042,16 @@ class AuditLog:
                 for value in (signature_algorithm, key_id, public_key, signature)
             ):
                 raise AuditRetentionError(
-                    "automatic retention control state invalid: signature verification unavailable"
+                    f"{label} invalid: signature verification unavailable"
                 )
             return {}
         if signature_algorithm is None:
             raise AuditRetentionError(
-                "automatic retention control state invalid: signature missing"
+                f"{label} invalid: signature missing"
             )
         if signature_algorithm != "ed25519":
             raise AuditRetentionError(
-                "automatic retention control state invalid: signature algorithm mismatch"
+                f"{label} invalid: signature algorithm mismatch"
             )
         if (
             not isinstance(key_id, str)
@@ -2970,11 +3062,11 @@ class AuditLog:
             or not signature.strip()
         ):
             raise AuditRetentionError(
-                "automatic retention control state invalid: malformed signature fields"
+                f"{label} invalid: malformed signature fields"
             )
         if key_id in self.revoked_key_ids:
             raise AuditRetentionError(
-                "automatic retention control state invalid: signing key revoked"
+                f"{label} invalid: signing key revoked"
             )
         verify_key: Ed25519PublicKey | None = None
         expected_public_b64: str | None = None
@@ -2987,15 +3079,15 @@ class AuditLog:
             expected_public_b64 = trusted_b64
         else:
             raise AuditRetentionError(
-                "automatic retention control state invalid: signing key mismatch"
+                f"{label} invalid: signing key mismatch"
             )
         if expected_public_b64 is not None and public_key != expected_public_b64:
             raise AuditRetentionError(
-                "automatic retention control state invalid: public key mismatch"
+                f"{label} invalid: public key mismatch"
             )
         if not _verify_ed25519_signature(state, signature, verify_key):
             raise AuditRetentionError(
-                "automatic retention control state invalid: signature invalid"
+                f"{label} invalid: signature invalid"
             )
         return {
             "signature_algorithm": "ed25519",
@@ -3003,6 +3095,226 @@ class AuditLog:
             "public_key": public_key,
             "signature": signature,
         }
+
+    def _auto_retention_control_source_sig_locked(self) -> tuple[Any, Any]:
+        """状态文件与锚链文件 stat 指纹；任一变化都会触发重新验签与防回滚校验。"""
+        state_sig: tuple[int, int, int] | None = None
+        if self.auto_retention_control_path is not None:
+            try:
+                st = self.auto_retention_control_path.stat()
+                state_sig = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    getattr(st, "st_ino", 0),
+                )
+            except OSError:
+                state_sig = None
+        anchor_sig: tuple[int, int, int] | None = None
+        if self.auto_retention_control_anchor_path is not None:
+            try:
+                st = self.auto_retention_control_anchor_path.stat()
+                anchor_sig = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    getattr(st, "st_ino", 0),
+                )
+            except OSError:
+                anchor_sig = None
+        return state_sig, anchor_sig
+
+    def _set_auto_retention_control_anchor_stats(
+        self, info: dict[str, Any] | None
+    ) -> None:
+        with self._stats_lock:
+            if info is None:
+                self._auto_retention_control_anchor_sequence = 0
+                self._auto_retention_control_anchor_hash = None
+                self._auto_retention_control_anchor_entries = 0
+            else:
+                self._auto_retention_control_anchor_sequence = int(info["sequence"])
+                self._auto_retention_control_anchor_hash = str(info["entry_hash"])
+                self._auto_retention_control_anchor_entries = int(info["history_seq"])
+
+    def _load_auto_retention_control_anchor_locked(self) -> dict[str, Any] | None:
+        """读取并校验共享控制状态追加式单调锚链；不存在返回 None。"""
+        path = self.auto_retention_control_anchor_path
+        if path is None:
+            return None
+        if self.auto_retention_control_anchor_error:
+            raise AuditRetentionError(
+                "automatic retention control state anchor invalid: "
+                + self.auto_retention_control_anchor_error
+            )
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise AuditRetentionError(
+                f"automatic retention control state anchor read failed: {exc}"
+            ) from exc
+        lines = raw.splitlines()
+        if not lines or any(not line.strip() for line in lines):
+            raise AuditRetentionError(
+                "automatic retention control state anchor invalid: empty or malformed anchor history"
+            )
+        label = "automatic retention control state anchor"
+        expected_prev_hash = GENESIS_HASH
+        previous_sequence = 0
+        last_info: dict[str, Any] | None = None
+        for index, line in enumerate(lines, start=1):
+            try:
+                parsed = json.loads(line)
+            except (ValueError, TypeError) as exc:
+                raise AuditRetentionError(
+                    f"{label} invalid: malformed JSON at line {index}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise AuditRetentionError(
+                    f"{label} invalid: line {index} is not a JSON object"
+                )
+            version = parsed.get("version")
+            history_seq = parsed.get("history_seq")
+            prev_hash = parsed.get("prev_hash")
+            sequence = parsed.get("sequence")
+            state_sha256 = parsed.get("state_sha256")
+            recorded_at = parsed.get("recorded_at")
+            entry_hash = parsed.get("entry_hash")
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version != 1
+            ):
+                raise AuditRetentionError(
+                    f"{label} invalid: unsupported version at line {index}"
+                )
+            if (
+                isinstance(history_seq, bool)
+                or not isinstance(history_seq, int)
+                or history_seq != index
+            ):
+                raise AuditRetentionError(
+                    f"{label} invalid: malformed history sequence at line {index}"
+                )
+            if not _is_hex64(prev_hash) or prev_hash != expected_prev_hash:
+                raise AuditRetentionError(
+                    f"{label} invalid: broken hash chain at line {index}"
+                )
+            if (
+                isinstance(sequence, bool)
+                or not isinstance(sequence, int)
+                or sequence < 1
+                or sequence != previous_sequence + 1
+            ):
+                raise AuditRetentionError(
+                    f"{label} invalid: malformed control sequence at line {index}"
+                )
+            if not _is_hex64(state_sha256):
+                raise AuditRetentionError(
+                    f"{label} invalid: malformed state hash at line {index}"
+                )
+            if not isinstance(recorded_at, str) or not recorded_at.strip():
+                raise AuditRetentionError(
+                    f"{label} invalid: malformed recorded_at at line {index}"
+                )
+            if not _is_hex64(entry_hash) or entry_hash != _compute_control_anchor_entry_hash(
+                parsed
+            ):
+                raise AuditRetentionError(
+                    f"{label} invalid: entry hash mismatch at line {index}"
+                )
+            self._verify_auto_retention_control_state_signature_locked(
+                parsed, label=label
+            )
+            expected_prev_hash = entry_hash
+            previous_sequence = sequence
+            last_info = {
+                "version": 1,
+                "history_seq": history_seq,
+                "sequence": sequence,
+                "state_sha256": state_sha256,
+                "recorded_at": recorded_at,
+                "prev_hash": prev_hash,
+                "entry_hash": entry_hash,
+            }
+        return last_info
+
+    def _ensure_auto_retention_control_anchor_absent_locked(self) -> None:
+        if self.auto_retention_control_anchor_path is None:
+            return
+        info = self._load_auto_retention_control_anchor_locked()
+        if info is not None:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: "
+                "state file missing while anchor present"
+            )
+
+    def _verify_auto_retention_control_anchor_matches_state_locked(
+        self, state: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if self.auto_retention_control_anchor_path is None:
+            return None
+        info = self._load_auto_retention_control_anchor_locked()
+        if info is None:
+            raise AuditRetentionError(
+                "automatic retention control state anchor invalid: anchor missing"
+            )
+        state_sequence = int(state["sequence"])
+        if state_sequence != int(info["sequence"]):
+            raise AuditRetentionError(
+                "automatic retention control state anchor mismatch: "
+                f"state sequence {state_sequence} != anchor sequence {info['sequence']}"
+            )
+        if _compute_control_state_sha256(state) != info["state_sha256"]:
+            raise AuditRetentionError(
+                "automatic retention control state anchor mismatch: "
+                "state hash differs from latest anchor"
+            )
+        self._set_auto_retention_control_anchor_stats(info)
+        return info
+
+    def _restore_auto_retention_control_state_file_locked(
+        self, path: Path, old_bytes: bytes | None
+    ) -> str | None:
+        """锚链写入失败时尽力恢复写入前的共享控制状态文件字节。"""
+        tmp_path = path.with_name(
+            f".{path.name}.restore.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            if old_bytes is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tmp_path.open("wb") as handle:
+                    handle.write(old_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, path)
+            _fsync_directory(path.parent)
+            return None
+        except OSError as exc:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return str(exc)
+
+    def _restore_auto_retention_control_anchor_file_locked(
+        self, path: Path, previous_size: int, existed: bool
+    ) -> str | None:
+        """锚链追加失败时尽力回退本次追加并保持原文件状态。"""
+        try:
+            if not existed:
+                path.unlink(missing_ok=True)
+            elif path.exists():
+                with path.open("r+b") as handle:
+                    handle.truncate(previous_size)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            _fsync_directory(path.parent)
+            return None
+        except OSError as exc:
+            return str(exc)
 
     def _read_auto_retention_control_state_locked(self) -> dict[str, Any] | None:
         """读取共享暂停状态文件；不存在返回 None，格式/IO 错误抛 AuditRetentionError。"""
@@ -3012,6 +3324,7 @@ class AuditLog:
         try:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            self._ensure_auto_retention_control_anchor_absent_locked()
             return None
         except OSError as exc:
             raise AuditRetentionError(
@@ -3070,6 +3383,7 @@ class AuditLog:
         signature_fields = self._verify_auto_retention_control_state_signature_locked(
             parsed
         )
+        self._verify_auto_retention_control_anchor_matches_state_locked(parsed)
         normalized = {
             "version": 1,
             "sequence": sequence,
@@ -3084,56 +3398,163 @@ class AuditLog:
     def _write_auto_retention_control_state_locked(
         self, state: dict[str, Any]
     ) -> dict[str, Any]:
-        """原子写出共享暂停状态（临时文件+fsync+os.replace+目录 fsync）。"""
+        """原子写出共享暂停状态，并在配置时追加单调锚链；失败时回退文件与锚链。"""
         path = self.auto_retention_control_path
         if path is None:
             return dict(state)
         signed_state = self._sign_auto_retention_control_state_locked(state)
+        try:
+            old_state_bytes = path.read_bytes()
+        except FileNotFoundError:
+            old_state_bytes = None
+        except OSError as exc:
+            message = f"automatic retention control state read failed: {exc}"
+            self._record_auto_retention_control_sync_error(message)
+            raise AuditRetentionError(message) from exc
+
+        anchor_path = self.auto_retention_control_anchor_path
+        anchor_entry: dict[str, Any] | None = None
+        anchor_entry_hash: str | None = None
+        anchor_history_seq = 0
+        anchor_prev_size = 0
+        anchor_existed = False
+        if anchor_path is not None:
+            anchor_info = self._load_auto_retention_control_anchor_locked()
+            expected_sequence = (
+                int(anchor_info["sequence"]) + 1 if anchor_info is not None else 1
+            )
+            new_sequence = int(signed_state["sequence"])
+            if new_sequence != expected_sequence:
+                message = (
+                    "automatic retention control state anchor mismatch: "
+                    f"next state sequence {new_sequence} != expected anchor sequence "
+                    f"{expected_sequence}"
+                )
+                self._record_auto_retention_control_sync_error(message)
+                raise AuditRetentionError(message)
+            anchor_history_seq = (
+                int(anchor_info["history_seq"]) + 1 if anchor_info is not None else 1
+            )
+            anchor_prev_hash = (
+                str(anchor_info["entry_hash"])
+                if anchor_info is not None
+                else GENESIS_HASH
+            )
+            base_entry: dict[str, Any] = {
+                "version": 1,
+                "history_seq": anchor_history_seq,
+                "prev_hash": anchor_prev_hash,
+                "sequence": new_sequence,
+                "state_sha256": _compute_control_state_sha256(signed_state),
+                "recorded_at": utc_now(),
+            }
+            base_entry["entry_hash"] = _compute_control_anchor_entry_hash(base_entry)
+            anchor_entry = self._sign_auto_retention_control_state_locked(
+                base_entry, label="automatic retention control state anchor"
+            )
+            anchor_entry_hash = str(base_entry["entry_hash"])
+            try:
+                anchor_prev_size = anchor_path.stat().st_size
+                anchor_existed = True
+            except FileNotFoundError:
+                anchor_prev_size = 0
+                anchor_existed = False
+            except OSError as exc:
+                message = f"automatic retention control state anchor stat failed: {exc}"
+                self._record_auto_retention_control_sync_error(message)
+                raise AuditRetentionError(message) from exc
+
+        state_payload = (
+            json.dumps(signed_state, ensure_ascii=False, separators=(",", ":"))
+            + "\n"
+        )
         tmp_path = path.with_name(
             f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
         )
+        state_replaced = False
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
-                handle.write(
-                    json.dumps(signed_state, ensure_ascii=False, separators=(",", ":"))
-                    + "\n"
-                )
+                handle.write(state_payload)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, path)
+            state_replaced = True
             try:
                 _fsync_directory(path.parent)
             except OSError as exc:
                 raise AuditRetentionError(
                     f"automatic retention control state directory fsync failed: {exc}"
                 ) from exc
-        except AuditRetentionError as exc:
+        except (AuditRetentionError, OSError) as exc:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            self._record_auto_retention_control_sync_error(str(exc))
-            raise
-        except OSError as exc:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            message = f"automatic retention control state write failed: {exc}"
+            if isinstance(exc, AuditRetentionError):
+                message = str(exc)
+                cause: BaseException = exc
+            else:
+                message = f"automatic retention control state write failed: {exc}"
+                cause = exc
+            if state_replaced:
+                restore_error = self._restore_auto_retention_control_state_file_locked(
+                    path, old_state_bytes
+                )
+                if restore_error:
+                    message += f"; control state rollback failed: {restore_error}"
             self._record_auto_retention_control_sync_error(message)
-            raise AuditRetentionError(message) from exc
+            raise AuditRetentionError(message) from cause
+
+        if anchor_path is not None and anchor_entry is not None:
+            anchor_payload = (
+                json.dumps(anchor_entry, ensure_ascii=False, separators=(",", ":"))
+                + "\n"
+            )
+            try:
+                anchor_path.parent.mkdir(parents=True, exist_ok=True)
+                with anchor_path.open("a", encoding="utf-8", newline="\n") as handle:
+                    handle.write(anchor_payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    _fsync_directory(anchor_path.parent)
+                except OSError as exc:
+                    raise OSError(
+                        f"control state anchor directory fsync failed: {exc}"
+                    ) from exc
+            except OSError as exc:
+                anchor_restore_error = (
+                    self._restore_auto_retention_control_anchor_file_locked(
+                        anchor_path, anchor_prev_size, anchor_existed
+                    )
+                )
+                state_restore_error = (
+                    self._restore_auto_retention_control_state_file_locked(
+                        path, old_state_bytes
+                    )
+                )
+                message = f"automatic retention control state anchor write failed: {exc}"
+                if anchor_restore_error:
+                    message += f"; anchor rollback failed: {anchor_restore_error}"
+                if state_restore_error:
+                    message += f"; control state rollback failed: {state_restore_error}"
+                self._record_auto_retention_control_sync_error(message)
+                raise AuditRetentionError(message) from exc
+
         self._auto_retention_control_seen = True
         self._auto_retention_control_missing_reported = False
-        try:
-            st = path.stat()
-            self._auto_retention_control_last_sig = (
-                st.st_mtime_ns,
-                st.st_size,
-                getattr(st, "st_ino", 0),
+        self._auto_retention_control_last_sig = (
+            self._auto_retention_control_source_sig_locked()
+        )
+        if anchor_entry is not None and anchor_entry_hash is not None:
+            self._set_auto_retention_control_anchor_stats(
+                {
+                    "sequence": int(anchor_entry["sequence"]),
+                    "entry_hash": anchor_entry_hash,
+                    "history_seq": anchor_history_seq,
+                }
             )
-        except OSError:
-            self._auto_retention_control_last_sig = None
         return signed_state
 
     def _apply_auto_retention_control_state_locked(
@@ -3234,6 +3655,13 @@ class AuditLog:
         try:
             st = path.stat()
         except FileNotFoundError:
+            try:
+                self._ensure_auto_retention_control_anchor_absent_locked()
+            except AuditRetentionError as exc:
+                if not self._auto_retention_control_missing_reported:
+                    self._auto_retention_control_missing_reported = True
+                    self._record_auto_retention_control_sync_error(str(exc))
+                return False
             if (
                 self._auto_retention_control_seen
                 and not self._auto_retention_control_missing_reported
@@ -3248,7 +3676,7 @@ class AuditLog:
                 f"automatic retention control state stat failed: {exc}"
             )
             return False
-        sig = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+        sig = self._auto_retention_control_source_sig_locked()
         if not force and sig == self._auto_retention_control_last_sig:
             return False
         self._auto_retention_control_last_sig = sig
@@ -3324,15 +3752,9 @@ class AuditLog:
             )
             self._record_auto_retention_control_sync_error(message)
             raise AuditRetentionError(message)
-        try:
-            st = path.stat()
-            self._auto_retention_control_last_sig = (
-                st.st_mtime_ns,
-                st.st_size,
-                getattr(st, "st_ino", 0),
-            )
-        except OSError:
-            self._auto_retention_control_last_sig = None
+        self._auto_retention_control_last_sig = (
+            self._auto_retention_control_source_sig_locked()
+        )
         self._auto_retention_control_seen = True
         self._auto_retention_control_missing_reported = False
         with self._stats_lock:
@@ -3346,15 +3768,9 @@ class AuditLog:
         path = self.auto_retention_control_path
         if path is None:
             raise AuditRetentionError("automatic retention control path not configured")
-        try:
-            st = path.stat()
-            self._auto_retention_control_last_sig = (
-                st.st_mtime_ns,
-                st.st_size,
-                getattr(st, "st_ino", 0),
-            )
-        except OSError:
-            pass
+        self._auto_retention_control_last_sig = (
+            self._auto_retention_control_source_sig_locked()
+        )
         try:
             state = self._read_auto_retention_control_state_locked()
         except AuditRetentionError as exc:
@@ -3386,15 +3802,9 @@ class AuditLog:
             )
             self._record_auto_retention_control_sync_error(message)
             raise AuditRetentionError(message)
-        try:
-            st = path.stat()
-            self._auto_retention_control_last_sig = (
-                st.st_mtime_ns,
-                st.st_size,
-                getattr(st, "st_ino", 0),
-            )
-        except OSError:
-            self._auto_retention_control_last_sig = None
+        self._auto_retention_control_last_sig = (
+            self._auto_retention_control_source_sig_locked()
+        )
         self._auto_retention_control_seen = True
         self._auto_retention_control_missing_reported = False
         with self._stats_lock:
@@ -3429,6 +3839,11 @@ class AuditLog:
             "control_signature_required": self._auto_retention_control_signature_required(),
             "control_signed": self._auto_retention_control_signed,
             "control_signature_key_id": self._auto_retention_control_signature_key_id,
+            "control_anchor_configured": (
+                self.auto_retention_control_anchor_path is not None
+            ),
+            "control_anchor_sequence": self._auto_retention_control_anchor_sequence,
+            "control_anchor_hash": self._auto_retention_control_anchor_hash,
             "next_run_at": self._auto_retention_next_run_at,
             "next_delay_seconds": self._auto_retention_next_delay_seconds,
             "backoff_active": self._auto_retention_backoff_active,
