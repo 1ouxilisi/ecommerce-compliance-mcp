@@ -1,0 +1,79 @@
+{
+  "version": "0.28.0",
+  "generated_at": "2026-12-30T07:14:54Z",
+  "passed": true,
+  "passed_count": 14,
+  "total_count": 14,
+  "checks": [
+    {
+      "name": "production_stack_v0_28_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.28.0 mcp_image=ecommerce-compliance-mcp:0.28.0-mcp"
+    },
+    {
+      "name": "production_shared_control_defaults",
+      "passed": true,
+      "detail": "shared=True seq=0 errors=0"
+    },
+    {
+      "name": "production_control_disabled_conflict_and_noop",
+      "passed": true,
+      "detail": "pause=409/automatic retention scheduler not enabled resume=409/automatic retention scheduler not enabled seq=12332->12332"
+    },
+    {
+      "name": "temp_a_b_startup_shared_control_defaults",
+      "passed": true,
+      "detail": "a_seq=0 b_seq=0 next=2026-12-30T07:14:28.912Z"
+    },
+    {
+      "name": "temp_a_b_first_success_runs_and_manifest",
+      "passed": true,
+      "detail": "runs_a=2 runs_b=1 seq=12/12"
+    },
+    {
+      "name": "temp_a_pause_writes_shared_state_sequence1",
+      "passed": true,
+      "detail": "seq=1 paused_at=2026-12-30T07:14:29.632Z"
+    },
+    {
+      "name": "temp_b_observes_shared_pause_and_blocks_cycles",
+      "passed": true,
+      "detail": "b_seq=1 b_pauses=1 runs=3/1"
+    },
+    {
+      "name": "temp_a_restart_restores_persisted_pause",
+      "passed": true,
+      "detail": "paused=True seq=1 pauses=0 runs=0"
+    },
+    {
+      "name": "temp_b_resume_syncs_to_restarted_a_and_both_run",
+      "passed": true,
+      "detail": "b_resume_seq=2 a2_resumes=1 runs_b=2 runs_a2=1"
+    },
+    {
+      "name": "temp_control_corrupt_fail_closed_and_repair_seq4",
+      "passed": true,
+      "detail": "corrupt=503/1010 errors=1 repaired_seq=4"
+    },
+    {
+      "name": "temp_control_rollback_fail_closed_and_recover_seq6",
+      "passed": true,
+      "detail": "rollback=503/1010 seq6=6 runs_a2=2 runs_b=3"
+    },
+    {
+      "name": "temp_control_signature_tamper_missing_unknown_fail_closed",
+      "passed": true,
+      "detail": "tamper=503/1010 missing=503/automatic retention control state invalid: signature missing foreign=503/automatic retention control state invalid: signing key mismatch"
+    },
+    {
+      "name": "temp_readonly_verifier_trust_rotation_and_revoked_fail_closed",
+      "passed": true,
+      "detail": "ro_status=503/automatic retention control state signing key unavailable revoked_err=automatic retention control state invalid: signing key revoked"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=7520f111b635bfb8 health=ok seq=12332->12332"
+    }
+  ]
+}

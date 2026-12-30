@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.27.0
+# 电商直播话术合规校验服务 · 接口契约 v0.28.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -20,7 +20,7 @@
 - 审计目录项落盘耐久：`AUDIT_FSYNC=1` 时在 POSIX 平台对审计父目录（追加/轮转后）、锚点父目录（`os.replace` 后）与锚点历史父目录（追加后）执行 `fsync`，固化新建、重命名与原子替换产生的目录项；Windows 开发环境自动跳过；失败按写入/锚点失败关闭并自动恢复
 - 运行时审计保留对账：`POST /api/v1/audit/retention/reconcile`（v0.19.0 新增）按当前配置立即执行一次保留对账（写/升级签名清单、裁剪超限归档段与残留孤儿段），仅 `admin` 可调用，不写审计记录、不占限流配额；失败返回 HTTP 503 / code `1010` 并使 `/healthz` 降级、`/readyz` 503，下一次成功对账恢复
 - 审计保留周期自动对账：`AUDIT_RETENTION_AUTO_INTERVAL_SECONDS`（非负整数秒，默认 `0` 关闭）大于 0 时，API 与 MCP 启动后由后台守护线程按周期执行与手动对账相同的保留对账；失败记录 `auto_retention_error` 并使 `/healthz` 降级、`/readyz` 503，下一周期成功自动恢复；多进程部署通过审计 `.lock` 跨进程文件锁串行且幂等
-- 自动对账调度运行时暂停/恢复：`POST /api/v1/audit/retention/auto/pause` 与 `POST /api/v1/audit/retention/auto/resume`（v0.26.0 新增）仅 `admin` 可调用，不写审计、不占限流配额；暂停清空下一周期截止时间并保留调度线程，`auto_retention_scheduler_running=true`、`auto_retention_paused=true`，看门狗不误报 `overdue`/`scheduler_degraded`；恢复按当前连续失败退避与抖动重新计算下一周期并唤醒等待；未启用自动调度或调度线程未运行时返回 HTTP 409 / code `1011`；v0.27.0 新增可选 `AUDIT_RETENTION_AUTO_CONTROL_PATH`，配置后多进程共享持久化暂停/恢复状态、重启恢复持久化暂停态、序号防回滚，状态损坏/缺失/回滚/写失败返回 HTTP 503 / code `1010`（未配置时保持进程内行为）
+- 自动对账调度运行时暂停/恢复：`POST /api/v1/audit/retention/auto/pause` 与 `POST /api/v1/audit/retention/auto/resume`（v0.26.0 新增）仅 `admin` 可调用，不写审计、不占限流配额；暂停清空下一周期截止时间并保留调度线程，`auto_retention_scheduler_running=true`、`auto_retention_paused=true`，看门狗不误报 `overdue`/`scheduler_degraded`；恢复按当前连续失败退避与抖动重新计算下一周期并唤醒等待；未启用自动调度或调度线程未运行时返回 HTTP 409 / code `1011`；v0.28.0 新增可选 `AUDIT_RETENTION_AUTO_CONTROL_PATH`，配置后多进程共享持久化暂停/恢复状态、重启恢复持久化暂停态、序号防回滚，状态损坏/缺失/回滚/写失败返回 HTTP 503 / code `1010`（未配置时保持进程内行为）
 - 指标：`GET /metrics` 暴露请求总数、5xx 错误、按状态码响应计数 `ecommerce_compliance_http_responses_total{status}`、in-flight、延迟直方图、审计状态指标、限流指标（`ecommerce_compliance_rate_limit_backend_info{backend}`、`ecommerce_compliance_rate_limit_healthy`、`ecommerce_compliance_rate_limit_rejections_total`、`ecommerce_compliance_rate_limit_store_errors_total`）与 API Key 存储指标（`ecommerce_compliance_auth_healthy`、`ecommerce_compliance_auth_source_info{source}`、`ecommerce_compliance_auth_file_configured`、`ecommerce_compliance_auth_keys`、`ecommerce_compliance_auth_active_keys`、`ecommerce_compliance_auth_expired_keys`、`ecommerce_compliance_auth_reloads_total`、`ecommerce_compliance_auth_reload_errors_total`、`ecommerce_compliance_auth_store_errors_total`）；鉴权规则与 `/metrics` 原有约定一致
 
 请求体：
@@ -1128,6 +1128,18 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 - 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_control_shared`（gauge）、`ecommerce_compliance_audit_auto_retention_control_sequence`（gauge）、`ecommerce_compliance_audit_auto_retention_control_sync_errors_total`（counter）。
 - 边界：序号防回滚基于状态文件内 `sequence` 与本进程已应用序号（非外部签名锚）；文件被删除后新建低序号会被拒绝，恢复需写入不低于当前已应用序号的有效状态；调度同步采用文件 stat 指纹 + `0.25s` 轮询（非实时事件通知）；状态文件所在卷需支持原子 rename 与目录 `fsync`（Windows 开发环境跳过目录 `fsync`）；未配置该环境变量时完全保持 v0.26.0 行为；不改变检测规则、REST/MCP 业务字段、对账锁语义、保留清单与审计链哈希格式。
 
+### 5.73 共享控制状态 Ed25519 签名与密钥轮换/吊销（v0.28.0）
+
+不新增环境变量。复用审计 Ed25519 签名配置（`AUDIT_SIGNING_PRIVATE_KEY_PATH`/`AUDIT_SIGNING_PRIVATE_KEY`、`AUDIT_SIGNING_KEY_ID`、`AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS`/`_PATH`、`AUDIT_SIGNING_REVOKED_KEY_IDS` 与签名吊销列表）：
+
+- 签名必需判定：只要配置了 Ed25519 签名私钥、信任公钥/信任库或吊销列表，共享控制状态文件就必须带合法 Ed25519 签名；未配置任何 Ed25519 签名/信任/吊销配置时完全保持 v0.27.0 无签名兼容行为（但读到带签名字段的状态文件仍失败关闭，报 `signature verification unavailable`）。
+- 状态文件签名字段：`signature_algorithm="ed25519"`、`key_id`（签名者 key id）、`public_key`（签名者原始公钥 Base64）与 `signature`（对除 `signature` 外全部字段的规范 JSON 计算的 Ed25519 签名，算法与审计锚点一致）。状态文件原子写入前按当前进程私钥签名；未配置私钥但配置信任公钥的只读验证进程可以加载并校验状态，但暂停/恢复写入必须失败关闭（`signing key unavailable`）。
+- 验签与失败关闭：读取、启动加载、后台轮询同步与暂停/恢复命令均先校验签名；覆盖字段篡改报 `signature invalid`，缺少签名报 `signature missing`，算法不符报 `signature algorithm mismatch`，未知签名者报 `signing key mismatch`，公钥不符报 `public key mismatch`，签名者已被静态或热加载吊销列表吊销报 `signing key revoked`。失败时暂停/恢复端点返回 HTTP 503 / code `1010`，不覆盖状态文件、不改变本地暂停状态，并记录 `auto_retention_control_sync_errors` 与 `auto_retention_control_last_sync_error`；启动加载失败抛 `AuditRetentionError` 拒绝启动调度；后台同步失败仅记录错误，修复合法签名状态后自动恢复。
+- 密钥轮换：当前签名私钥签发的状态由当前公钥验证；历史状态或在轮换窗口由旧私钥签发的状态，通过 `AUDIT_SIGNING_TRUSTED_PUBLIC_KEYS` 信任旧公钥验证；状态文件 `key_id` 与公钥必须匹配当前密钥或信任库中的同一项，签名覆盖 `key_id`/`public_key`；签发进程必须持有对应私钥。已被吊销的旧签名者即使仍在信任库中也拒绝验证。
+- 响应与状态字段：暂停/恢复成功响应在 v0.27.0 的 14 个字段基础上新增 `control_signature_required`、`control_signed`（最近一次已验证/已写入状态是否带合法 Ed25519 签名）与 `control_signature_key_id`（最近一次验证/写入状态的签名 key id，无签名为 `null`），共 17 个字段。`/api/v1/audit/status` 新增 `auto_retention_control_signature_required`、`auto_retention_control_signed`、`auto_retention_control_signature_key_id`。
+- 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_control_signature_required`（gauge）与 `ecommerce_compliance_audit_auto_retention_control_signed`（gauge）；原共享控制指标保持兼容。
+- 边界：签名保护控制状态内容完整性、签名者身份、轮换与吊销；v0.27.0 的进程内序号防回滚仍只基于文件内 `sequence` 与本进程已应用序号，整份旧签名状态在进程重启后回放仍需外部单调锚/WORM 补充，不在本版范围内；签名配置缺失/损坏时按既有审计签名错误失败关闭；未配置 Ed25519 时保持 v0.27.0 行为；不改变检测规则、REST/MCP 业务字段、对账锁语义、保留清单与审计链哈希格式。
+
 ## 6. 错误码约定
 
 | code | HTTP | 说明 |
@@ -1142,7 +1154,7 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 | 1007 | 413 | 请求体超过 `MAX_REQUEST_BYTES` 上限（HTTP 层直接拒绝） |
 | 1008 | 503 | 限流存储不可用（SQLite 数据库异常或关闭），拒绝请求 |
 | 1009 | 503 | API Key 存储不可用（`API_KEYS_FILE` 缺失、不可读、文件变更中或校验失败），认证失败关闭 |
-| 1010 | 503 | 运行时审计保留对账失败（`AuditRetentionError`：保留清单无效、配置非法、审计未启用或对账执行失败）或共享暂停控制状态损坏/缺失/回滚/写入失败（v0.27.0）；手动对账失败时 `/healthz` 降级、`/readyz` 503，下一次成功对账恢复 |
+| 1010 | 503 | 运行时审计保留对账失败（`AuditRetentionError`：保留清单无效、配置非法、审计未启用或对账执行失败）或共享暂停控制状态损坏/缺失/回滚/写失败/签名无效（v0.27.0/v0.28.0）；手动对账失败时 `/healthz` 降级、`/readyz` 503，下一次成功对账恢复 |
 | 1011 | 409 | 自动对账调度暂停/恢复冲突：自动调度未启用（间隔为 0、未配置审计路径或审计未启用）或调度线程未运行；不改变状态与健康检查 |
 | 5000 | 500 | 服务内部错误 |
 
@@ -1161,6 +1173,7 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.28.0` 共享控制状态 Ed25519 签名与密钥轮换/吊销：配置 Ed25519 审计签名、信任公钥或吊销列表时，`AUDIT_RETENTION_AUTO_CONTROL_PATH` 状态文件必须携带 `signature_algorithm=ed25519`/`key_id`/`public_key`/`signature`，写入前按当前密钥签名，读取/启动/同步/控制命令均验签并覆盖字段篡改、缺签名、未知签名者、公钥不符与已吊销密钥失败关闭（控制命令 HTTP 503 / code `1010`，启动拒绝调度）；支持当前密钥与轮换信任公钥验证、只读验证进程加载但无写私钥时拒写；暂停/恢复响应新增 `control_signature_required`/`control_signed`/`control_signature_key_id`（共 17 字段），状态新增 `auto_retention_control_signature_required`/`auto_retention_control_signed`/`auto_retention_control_signature_key_id`，指标新增 `ecommerce_compliance_audit_auto_retention_control_signature_required` 与 `ecommerce_compliance_audit_auto_retention_control_signed`；未配置 Ed25519 时保持 v0.27.0 行为，检测规则、REST/MCP 业务字段、调度抖动/退避、运行历史、看门狗、锁超时预算、签名保留清单与审计链格式保持不变。
 - `v0.27.0` 自动对账控制状态持久化与跨进程同步：新增可选 `AUDIT_RETENTION_AUTO_CONTROL_PATH`（默认关闭，Compose 默认 `/data/audit-auto-control.json`），状态文件带 `version`/`sequence`/`paused`/`paused_at`/`last_resumed_at`/`updated_at`，原子写 + fsync + 目录 fsync，同目录 `.lock` 跨进程串行；多进程共享暂停/恢复、重启恢复持久化暂停态、约 `0.25s` 轮询同步；损坏/非法/缺失/回滚/写失败控制命令返回 HTTP 503 / code `1010`（启动加载失败拒绝启动调度），记录同步错误并保持本地状态；暂停/恢复响应新增 `control_shared`/`control_sequence`（共 14 字段），状态新增 `auto_retention_control_shared`/`auto_retention_control_sequence`/`auto_retention_control_sync_errors`/`auto_retention_control_last_sync_error`，指标新增 `control_shared`/`control_sequence`/`control_sync_errors_total`；未配置时保持 v0.26.0 行为，检测规则、REST/MCP 业务字段、调度抖动/退避、运行历史、看门狗、锁超时预算、签名保留清单与审计链格式保持不变。
 - `v0.26.0` 自动对账调度运行时暂停/恢复控制：新增管理端 `POST /api/v1/audit/retention/auto/pause` 与 `POST /api/v1/audit/retention/auto/resume`（仅 `admin`，不写审计、不占限流配额），暂停清空下一周期截止时间并保留调度线程，看门狗不误报 `overdue`/降级；恢复按当前退避与抖动重新计算下一周期并唤醒等待；新增 `auto_retention_paused`、`auto_retention_paused_at`、`auto_retention_last_resumed_at`、`auto_retention_pauses`、`auto_retention_resumes` 状态字段与 `ecommerce_compliance_audit_auto_retention_paused`、`pauses_total`、`resumes_total` 指标；未启用或未运行时返回 HTTP 409 / code `1011`；检测规则、REST/MCP 业务字段、调度抖动/退避、运行历史、看门狗、锁超时预算、签名保留清单与审计链格式保持不变。
 - `v0.25.0` 自动对账调度运行历史与失败恢复观测：新增 `AUDIT_RETENTION_AUTO_HISTORY_SIZE`（非负整数，默认 `20`，最大 `200`，`0` 关闭），进程内保留最近 N 次自动对账记录（新到旧，含结果/耗时/变更/裁剪/锁等待/连续失败/错误），新增 `auto_retention_recoveries`、`auto_retention_last_failure_at`、`auto_retention_last_failure_error` 以及 `/metrics` 的 `history_size`、`history_entries`、`recoveries_total`；检测规则、REST/MCP 业务字段、调度抖动/退避、看门狗、锁超时预算、签名保留清单与审计链格式保持不变。

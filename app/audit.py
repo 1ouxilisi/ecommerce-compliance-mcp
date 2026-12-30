@@ -744,6 +744,8 @@ class AuditLog:
         self.auto_retention_control_sync_errors = 0
         self.auto_retention_control_last_sync_error: str | None = None
         self._auto_retention_control_applied_seq = 0
+        self._auto_retention_control_signed = False
+        self._auto_retention_control_signature_key_id: str | None = None
         self._auto_retention_control_last_sig: tuple[int, int, int] | None = None
         self._auto_retention_control_seen = False
         self._auto_retention_control_missing_reported = False
@@ -1396,6 +1398,10 @@ class AuditLog:
             auto_retention_control_last_sync_error = (
                 self.auto_retention_control_last_sync_error
             )
+            auto_retention_control_signed = self._auto_retention_control_signed
+            auto_retention_control_signature_key_id = (
+                self._auto_retention_control_signature_key_id
+            )
             auto_retention_recent_runs = [
                 dict(item) for item in reversed(self._auto_retention_history)
             ]
@@ -1552,6 +1558,13 @@ class AuditLog:
             "auto_retention_control_sequence": auto_retention_control_sequence,
             "auto_retention_control_sync_errors": auto_retention_control_sync_errors,
             "auto_retention_control_last_sync_error": auto_retention_control_last_sync_error,
+            "auto_retention_control_signature_required": (
+                self._auto_retention_control_signature_required()
+            ),
+            "auto_retention_control_signed": auto_retention_control_signed,
+            "auto_retention_control_signature_key_id": (
+                auto_retention_control_signature_key_id
+            ),
             "auto_retention_scheduler_started_at": auto_retention_scheduler_started_at,
             "auto_retention_overdue": auto_overdue,
             "auto_retention_overdue_grace_seconds": self.auto_retention_overdue_grace_seconds,
@@ -2887,6 +2900,110 @@ class AuditLog:
             self.auto_retention_control_last_sync_error = message
         logger.error("audit auto retention control sync failed: %s", message)
 
+    def _auto_retention_control_signature_required(self) -> bool:
+        """配置 Ed25519 签名、信任公钥或吊销校验时，共享控制状态必须带签名。"""
+        return bool(
+            self.signing_requested
+            or self.trusted_public_keys
+            or self.signing_error is not None
+            or self.trust_store_error is not None
+            or self.revocation_list_path is not None
+        )
+
+    def _sign_auto_retention_control_state_locked(
+        self, state: dict[str, Any]
+    ) -> dict[str, Any]:
+        """按当前审计签名配置为共享控制状态附加 Ed25519 签名。"""
+        signed = {
+            key: value
+            for key, value in state.items()
+            if key not in ("signature_algorithm", "key_id", "public_key", "signature")
+        }
+        if not self._auto_retention_control_signature_required():
+            return signed
+        if (
+            self.signing_key is None
+            or self.signing_key_id is None
+            or self.public_key_b64 is None
+        ):
+            raise AuditRetentionError(
+                "automatic retention control state signing key unavailable"
+            )
+        signed["signature_algorithm"] = "ed25519"
+        signed["key_id"] = self.signing_key_id
+        signed["public_key"] = self.public_key_b64
+        signed["signature"] = _compute_ed25519_signature(signed, self.signing_key)
+        return signed
+
+    def _verify_auto_retention_control_state_signature_locked(
+        self, state: dict[str, Any]
+    ) -> dict[str, Any]:
+        """校验共享控制状态签名，覆盖当前密钥、轮换信任公钥与吊销名单。"""
+        signature_algorithm = state.get("signature_algorithm")
+        key_id = state.get("key_id")
+        public_key = state.get("public_key")
+        signature = state.get("signature")
+        required = self._auto_retention_control_signature_required()
+        if not required:
+            if any(
+                value is not None
+                for value in (signature_algorithm, key_id, public_key, signature)
+            ):
+                raise AuditRetentionError(
+                    "automatic retention control state invalid: signature verification unavailable"
+                )
+            return {}
+        if signature_algorithm is None:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: signature missing"
+            )
+        if signature_algorithm != "ed25519":
+            raise AuditRetentionError(
+                "automatic retention control state invalid: signature algorithm mismatch"
+            )
+        if (
+            not isinstance(key_id, str)
+            or not key_id.strip()
+            or not isinstance(public_key, str)
+            or not public_key.strip()
+            or not isinstance(signature, str)
+            or not signature.strip()
+        ):
+            raise AuditRetentionError(
+                "automatic retention control state invalid: malformed signature fields"
+            )
+        if key_id in self.revoked_key_ids:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: signing key revoked"
+            )
+        verify_key: Ed25519PublicKey | None = None
+        expected_public_b64: str | None = None
+        if self.signing_key is not None and key_id == self.signing_key_id:
+            verify_key = self.signing_key.public_key()
+            expected_public_b64 = self.public_key_b64
+        elif key_id in self.trusted_public_keys:
+            trusted_raw, trusted_b64 = self.trusted_public_keys[key_id]
+            verify_key = Ed25519PublicKey.from_public_bytes(trusted_raw)
+            expected_public_b64 = trusted_b64
+        else:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: signing key mismatch"
+            )
+        if expected_public_b64 is not None and public_key != expected_public_b64:
+            raise AuditRetentionError(
+                "automatic retention control state invalid: public key mismatch"
+            )
+        if not _verify_ed25519_signature(state, signature, verify_key):
+            raise AuditRetentionError(
+                "automatic retention control state invalid: signature invalid"
+            )
+        return {
+            "signature_algorithm": "ed25519",
+            "key_id": key_id,
+            "public_key": public_key,
+            "signature": signature,
+        }
+
     def _read_auto_retention_control_state_locked(self) -> dict[str, Any] | None:
         """读取共享暂停状态文件；不存在返回 None，格式/IO 错误抛 AuditRetentionError。"""
         path = self.auto_retention_control_path
@@ -2950,7 +3067,10 @@ class AuditLog:
             raise AuditRetentionError(
                 "automatic retention control state invalid: active state has paused_at"
             )
-        return {
+        signature_fields = self._verify_auto_retention_control_state_signature_locked(
+            parsed
+        )
+        normalized = {
             "version": 1,
             "sequence": sequence,
             "paused": paused,
@@ -2958,14 +3078,17 @@ class AuditLog:
             "last_resumed_at": last_resumed_at,
             "updated_at": updated_at,
         }
+        normalized.update(signature_fields)
+        return normalized
 
     def _write_auto_retention_control_state_locked(
         self, state: dict[str, Any]
-    ) -> None:
+    ) -> dict[str, Any]:
         """原子写出共享暂停状态（临时文件+fsync+os.replace+目录 fsync）。"""
         path = self.auto_retention_control_path
         if path is None:
-            return
+            return dict(state)
+        signed_state = self._sign_auto_retention_control_state_locked(state)
         tmp_path = path.with_name(
             f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
         )
@@ -2973,7 +3096,7 @@ class AuditLog:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
                 handle.write(
-                    json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+                    json.dumps(signed_state, ensure_ascii=False, separators=(",", ":"))
                     + "\n"
                 )
                 handle.flush()
@@ -3011,6 +3134,7 @@ class AuditLog:
             )
         except OSError:
             self._auto_retention_control_last_sig = None
+        return signed_state
 
     def _apply_auto_retention_control_state_locked(
         self,
@@ -3024,7 +3148,16 @@ class AuditLog:
         paused = bool(state["paused"])
         paused_at = state.get("paused_at")
         last_resumed_at = state.get("last_resumed_at")
+        signature_algorithm = state.get("signature_algorithm")
+        signature_key_id = state.get("key_id")
+        signed_state = signature_algorithm == "ed25519" and isinstance(
+            signature_key_id, str
+        )
         with self._stats_lock:
+            self._auto_retention_control_signed = signed_state
+            self._auto_retention_control_signature_key_id = (
+                signature_key_id if signed_state else None
+            )
             was_paused = self.auto_retention_paused
             # 调度尚未启动时的状态同步（如启动期 run_startup_retention 内调用
             # status()）只恢复共享状态，不把暂停/恢复计为本进程的运行时转换；
@@ -3146,6 +3279,16 @@ class AuditLog:
         with self._stats_lock:
             self.auto_retention_control_last_sync_error = None
         if seq == self._auto_retention_control_applied_seq:
+            signature_algorithm = state.get("signature_algorithm")
+            signature_key_id = state.get("key_id")
+            signed_state = signature_algorithm == "ed25519" and isinstance(
+                signature_key_id, str
+            )
+            with self._stats_lock:
+                self._auto_retention_control_signed = signed_state
+                self._auto_retention_control_signature_key_id = (
+                    signature_key_id if signed_state else None
+                )
             return False
         return self._apply_auto_retention_control_state_locked(
             state, count_transition=True, startup=False
@@ -3283,6 +3426,9 @@ class AuditLog:
             "resumes": self.auto_retention_resumes,
             "control_shared": self.auto_retention_control_path is not None,
             "control_sequence": self._auto_retention_control_applied_seq,
+            "control_signature_required": self._auto_retention_control_signature_required(),
+            "control_signed": self._auto_retention_control_signed,
+            "control_signature_key_id": self._auto_retention_control_signature_key_id,
             "next_run_at": self._auto_retention_next_run_at,
             "next_delay_seconds": self._auto_retention_next_delay_seconds,
             "backoff_active": self._auto_retention_backoff_active,
@@ -3336,7 +3482,9 @@ class AuditLog:
                             "last_resumed_at": state.get("last_resumed_at"),
                             "updated_at": now,
                         }
-                        self._write_auto_retention_control_state_locked(new_state)
+                        new_state = self._write_auto_retention_control_state_locked(
+                            new_state
+                        )
                         self._apply_auto_retention_control_state_locked(
                             new_state, count_transition=True, startup=False
                         )
@@ -3434,7 +3582,9 @@ class AuditLog:
                             "last_resumed_at": now,
                             "updated_at": now,
                         }
-                        self._write_auto_retention_control_state_locked(new_state)
+                        new_state = self._write_auto_retention_control_state_locked(
+                            new_state
+                        )
                         self._apply_auto_retention_control_state_locked(
                             new_state, count_transition=True, startup=False
                         )
