@@ -159,6 +159,7 @@ async def lifespan(app: FastAPI):
         "audit_fsync=%s audit_dir_fsync=%s "
         "audit_retention_segments=%d audit_retention_max_bytes=%d "
         "audit_retention_max_age_seconds=%d audit_retention_auto_interval_seconds=%d "
+        "audit_retention_auto_overdue_grace_seconds=%d "
         "audit_retention_manifest=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
@@ -182,6 +183,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.retention_max_bytes,
         app.state.audit.retention_max_age_seconds,
         app.state.audit.auto_retention_interval_seconds,
+        app.state.audit.auto_retention_overdue_grace_seconds,
         bool(
             app.state.audit.retention_manifest_path is not None
             and app.state.audit.retention_manifest_path.exists()
@@ -421,7 +423,12 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "manual_retention_manifest_updated": False,
         "auto_retention_enabled": False,
         "auto_retention_interval_seconds": 0,
+        "auto_retention_scheduler_expected": False,
         "auto_retention_scheduler_running": False,
+        "auto_retention_scheduler_degraded": False,
+        "auto_retention_overdue": False,
+        "auto_retention_overdue_grace_seconds": 0,
+        "auto_retention_last_duration_seconds": 0.0,
         "auto_retention_runs": 0,
         "auto_retention_failures": 0,
         "auto_retention_consecutive_failures": 0,
@@ -593,6 +600,18 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_auto_retention_scheduler_running Whether the automatic retention scheduler thread is currently running.",
         "# TYPE ecommerce_compliance_audit_auto_retention_scheduler_running gauge",
         f"ecommerce_compliance_audit_auto_retention_scheduler_running {int(bool(audit_status.get('auto_retention_scheduler_running', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_scheduler_degraded Whether the automatic retention scheduler is expected but stopped or overdue.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_scheduler_degraded gauge",
+        f"ecommerce_compliance_audit_auto_retention_scheduler_degraded {int(bool(audit_status.get('auto_retention_scheduler_degraded', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_overdue Whether the next automatic retention cycle is overdue beyond the configured grace period.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_overdue gauge",
+        f"ecommerce_compliance_audit_auto_retention_overdue {int(bool(audit_status.get('auto_retention_overdue', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_overdue_grace_seconds Configured grace period after the scheduled deadline before the scheduler is considered overdue.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_overdue_grace_seconds gauge",
+        f"ecommerce_compliance_audit_auto_retention_overdue_grace_seconds {int(audit_status.get('auto_retention_overdue_grace_seconds', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_last_duration_seconds Duration of the most recent automatic retention reconciliation cycle in seconds (0 if none).",
+        "# TYPE ecommerce_compliance_audit_auto_retention_last_duration_seconds gauge",
+        f"ecommerce_compliance_audit_auto_retention_last_duration_seconds {float(audit_status.get('auto_retention_last_duration_seconds') or 0.0):.6f}",
         "# HELP ecommerce_compliance_audit_auto_retention_runs_total Automatic audit retention reconciliation attempts in this process.",
         "# TYPE ecommerce_compliance_audit_auto_retention_runs_total counter",
         f"ecommerce_compliance_audit_auto_retention_runs_total {int(audit_status.get('auto_retention_runs', 0) or 0)}",

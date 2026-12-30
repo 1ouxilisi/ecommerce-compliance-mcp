@@ -1,4 +1,4 @@
-"""v0.20.0 审计保留周期自动对账（AUDIT_RETENTION_AUTO_INTERVAL_SECONDS）测试。"""
+"""v0.21.0 审计保留周期自动对账（AUDIT_RETENTION_AUTO_INTERVAL_SECONDS）测试。"""
 
 from __future__ import annotations
 

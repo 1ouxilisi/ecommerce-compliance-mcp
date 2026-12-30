@@ -1,0 +1,59 @@
+{
+  "version": "0.21.0",
+  "generated_at": "2026-12-30T02:09:16Z",
+  "passed": true,
+  "passed_count": 10,
+  "total_count": 10,
+  "checks": [
+    {
+      "name": "production_stack_v0_21_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.21.0 mcp_image=ecommerce-compliance-mcp:0.21.0-mcp"
+    },
+    {
+      "name": "production_watchdog_defaults",
+      "passed": true,
+      "detail": "expected=False degraded=False grace=300"
+    },
+    {
+      "name": "production_watchdog_disabled_noop",
+      "passed": true,
+      "detail": "seq=8819->8819"
+    },
+    {
+      "name": "temp_watchdog_started_and_scheduled",
+      "passed": true,
+      "detail": "started_at=2026-12-30T02:09:04.026Z next_run_at=2026-12-30T02:09:06.026Z"
+    },
+    {
+      "name": "temp_watchdog_first_cycle_observability",
+      "passed": true,
+      "detail": "runs=1 duration=0.002667 next=2026-12-30T02:09:08.030Z"
+    },
+    {
+      "name": "temp_watchdog_second_cycle_advances_timeline",
+      "passed": true,
+      "detail": "runs=1->2 started=2026-12-30T02:09:06.027Z->2026-12-30T02:09:08.030Z"
+    },
+    {
+      "name": "temp_watchdog_overdue_degrades_health_while_running",
+      "passed": true,
+      "detail": "overdue=True degraded=True running=True ready=503 health=degraded runs=2"
+    },
+    {
+      "name": "temp_watchdog_recovers_and_records_blocked_duration",
+      "passed": true,
+      "detail": "runs=3 blocked_duration=1.163733 next=2026-12-30T02:09:13.203Z ready=200 health=ok"
+    },
+    {
+      "name": "temp_watchdog_steady_state_after_recovery",
+      "passed": true,
+      "detail": "runs=4 duration=0.00274 verify=True"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=8276fbea98ac1259 health=ok seq=8819->8819"
+    }
+  ]
+}

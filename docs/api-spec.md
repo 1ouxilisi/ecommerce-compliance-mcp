@@ -1,4 +1,4 @@
-# 电商直播话术合规校验服务 · 接口契约 v0.20.0
+# 电商直播话术合规校验服务 · 接口契约 v0.21.0
 
 固定输入输出格式，所有调用方（开发者、Agent、第三方系统）按本标准对接。
 
@@ -1051,6 +1051,17 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 - 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_enabled`、`ecommerce_compliance_audit_auto_retention_interval_seconds`、`ecommerce_compliance_audit_auto_retention_scheduler_running`、`ecommerce_compliance_audit_auto_retention_runs_total`、`ecommerce_compliance_audit_auto_retention_failures_total`、`ecommerce_compliance_audit_auto_retention_consecutive_failures`、`ecommerce_compliance_audit_auto_retention_pruned_segments`、`ecommerce_compliance_audit_auto_retention_pruned_bytes`、`ecommerce_compliance_audit_auto_retention_manifest_updates_total`、`ecommerce_compliance_audit_auto_retention_last_manifest_updated`。
 - 边界：间隔以进程单调等待事件计时（`threading.Event.wait`），不保证严格整点；每个 API/MCP 进程各自维护本进程统计与指标，跨进程实际清理以共享文件锁和磁盘结果为准；进程暂停、重启或退出期间不执行自动对账，重启后先由启动期 `run_startup_retention()` 收敛再进入周期调度；自动对账与手动对账共用保留清单与错误健康语义（任一错误均使健康检查降级直到对应下一次成功）；不替代外部监控与告警。
 
+### 5.66 审计保留自动调度健康看门狗与运行时观测（v0.21.0）
+
+`AUDIT_RETENTION_AUTO_OVERDUE_GRACE_SECONDS`（v0.21.0 新增，非负整数秒，默认 `300`；空值按 `300`，非法值按 `0` 处理）；不新增 HTTP 端点。
+
+- 调度时间线：`start_auto_retention_scheduler()` 成功时在启动线程前写入首周期截止时间与 `auto_retention_scheduler_started_at`；调度线程每轮以 `threading.Event.wait` 等待到截止时间，开始执行时写入 `auto_retention_last_started_at`，在 `finally` 中按单调时钟计算并写入 `auto_retention_last_duration_seconds`（失败或异常也记录），随后写入下一周期 `auto_retention_next_run_at` 与内部单调截止时间。对账等待或执行阻塞期间保留本轮原定截止时间，用于计算 `overdue`。
+- 状态字段：`/api/v1/audit/status` 在 v0.20.0 的 `auto_retention_*` 字段之外新增 `auto_retention_scheduler_expected`（`auto_retention_interval_seconds>0` 且审计路径已配置并启用）、`auto_retention_scheduler_degraded`、`auto_retention_scheduler_started_at`、`auto_retention_overdue`、`auto_retention_overdue_grace_seconds`、`auto_retention_last_started_at`、`auto_retention_last_duration_seconds`（首次周期完成前为 `null`，之后为保留 6 位小数的非负秒数）、`auto_retention_next_run_at`（UTC ISO-8601；未启动、从未启动或正常停止后为 `null`）。
+- 判定语义：`auto_retention_overdue=true` 当且仅当 `expected=true`、调度器曾成功启动、内部单调截止时间非空且 `monotonic_now > next_run_monotonic + grace_seconds`；`auto_retention_scheduler_degraded=true` 当且仅当 `expected=true`、曾成功启动且（`auto_retention_scheduler_running=false` 或 `auto_retention_overdue=true`）。从未启动的 `AuditLog` 实例（如单元测试直接构造）不标记退化；正常停止调度后因 `expected=true` 且线程不再运行而标记退化；停止等待超时且线程仍存活时保留线程引用和原截止时间，继续暴露 `running=true` 并在超过宽限期后标记 `overdue=true`。
+- 健康语义：`auto_retention_scheduler_degraded=true` 使 `AuditLog.status()["healthy"]=false`，`/healthz` 的 `audit.healthy=false` 且 `status="degraded"`、`/readyz` 返回 503；线程恢复运行或下一周期完成后 `overdue` 清零并恢复健康。`/healthz` 的 `audit` 概要仍保持 `enabled`/`configured`/`healthy`/`fail_closed` 四字段不变。
+- 指标：`/metrics` 新增 `ecommerce_compliance_audit_auto_retention_scheduler_degraded`、`ecommerce_compliance_audit_auto_retention_overdue`、`ecommerce_compliance_audit_auto_retention_overdue_grace_seconds`、`ecommerce_compliance_audit_auto_retention_last_duration_seconds`（无周期记录时为 `0.000000`）；原有 10 个自动对账指标保持兼容。
+- 边界：`overdue` 判定使用进程单调时钟，不受系统墙钟前跳影响；`next_run_at` 为写入截止时间时按墙钟换算的 UTC 展示值，仅用于观测；`grace_seconds=0` 时周期进入执行即触发 `overdue`（严格模式）。生产默认 `AUDIT_RETENTION_AUTO_INTERVAL_SECONDS=0` 时 `expected=false`、`degraded=false`，不改变既有健康行为；不替代外部监控告警，调度器阻塞本身仍依赖调用方/探针读取健康状态发现。`status()`/`health()` 中的吊销列表刷新为非阻塞（拿不到 `_crypto_lock` 时跳过本轮刷新），避免自动对账线程持锁阻塞在文件锁或慢 I/O 上时连带卡住 `/healthz`、`/readyz` 与 `/api/v1/audit/status`，确保看门狗退化可被观测。
+
 ## 6. 错误码约定
 
 | code | HTTP | 说明 |
@@ -1083,6 +1094,7 @@ v0.8.0 起支持 `RATE_LIMIT_BACKEND=sqlite` 持久滑动窗口后端：键按 A
 ## 7. 版本与兼容
 
 - 契约版本随服务能力升级；规则版本单独由 `rules/ecommerce_rules.json` 的 `rule_version` 标识（当前 `v1.7`）。
+- `v0.21.0` 审计保留自动调度健康看门狗与运行时观测：新增 `AUDIT_RETENTION_AUTO_OVERDUE_GRACE_SECONDS`（非负整数秒，默认 `300`），自动调度线程记录 `scheduler_started_at`/`last_started_at`/`last_duration_seconds`/`next_run_at`，并在预期运行但线程停止或超过截止时间 + 宽限期仍未完成周期时置 `auto_retention_scheduler_degraded=true`，`/healthz` 降级、`/readyz` 503，恢复后自动恢复；`/api/v1/audit/status` 新增 8 个状态字段，`/metrics` 新增 4 个指标；检测规则、REST/MCP 业务字段、签名保留清单格式与审计链哈希格式保持不变。
 - `v0.20.0` 审计保留周期自动对账：新增 `AUDIT_RETENTION_AUTO_INTERVAL_SECONDS`（非负整数秒，默认 `0` 关闭），API 与 MCP 启动后台守护线程按周期调用 `AuditLog.auto_reconcile_retention()`，复用跨进程文件锁与签名清单/裁剪逻辑，无变更时幂等且不触碰 `manual_retention_*` 统计；失败记录 `auto_retention_error` 并累加连续失败计数、使 `/healthz` 降级与 `/readyz` 503，下一周期成功自动恢复；`/api/v1/audit/status` 新增 `auto_retention_*` 字段，`/metrics` 新增 10 个 `ecommerce_compliance_audit_auto_retention_*` 指标；检测规则、REST/MCP 业务字段与审计链哈希格式保持不变。
 - `v0.19.0` 运行时审计保留对账：新增 `AuditLog.reconcile_retention()` 与管理端 `POST /api/v1/audit/retention/reconcile`（仅 `admin`，不写审计、不占限流配额），按当前配置立即写入/升级签名保留清单并裁剪超限归档段与未登记残留孤儿段，返回前后保留计划及 `changed`/`manifest_updated`/`pruned_segments`/`pruned_bytes`/`pruned_segment_names`；无变更时幂等且清单字节与 mtime 不变；保留清单无效/配置非法/审计未启用/对账失败返回 HTTP 503 / code `1010` 并记录 `manual_retention_error`（`/healthz` 降级、`/readyz` 503，下一次成功对账恢复）；`/api/v1/audit/status` 新增 `manual_retention_*` 字段，`/metrics` 新增 4 个 `ecommerce_compliance_audit_manual_retention_*` 指标；检测规则、REST/MCP 业务字段与审计链哈希格式保持不变。
 - `v0.18.0` 审计归档保留段数策略签名绑定与只读保留计划预览：签名保留清单新增 `policy_segments`（非负整数，随清单签名），旧 v0.15/v0.16/v0.17 清单缺少该字段时保持兼容并在下一次轮转/对账/启动自动升级写入，非法值报 `retention manifest segment fields malformed` 并失败关闭；新增只读 `retention_plan()` 与管理端 `GET /api/v1/audit/retention/plan`（支持 `segments`/`max_bytes`/`max_age_seconds` 候选策略预览，不写清单/不删段/不改计数），返回保留/待清理段、字节数、基线 seq、清单是否需更新及变更字段列表；`verify`、证据包导出与 `verify_audit_bundle.py` 离线校验交叉核对 `policy_segments` 与 `manifest_policy_segments`；检测规则、REST/MCP 业务字段与审计链哈希格式保持不变。

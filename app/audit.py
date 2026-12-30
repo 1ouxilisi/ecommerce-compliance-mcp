@@ -23,6 +23,8 @@ fsync 失败时回滚本次未同步的追加并计入写入失败（失败关�
 始终保留最新 1 个归档段；启动期执行保留策略即时收敛并记录 `startup_retention_*` 状态。
 可选配置 `AUDIT_RETENTION_AUTO_INTERVAL_SECONDS`（非负整数秒，默认 0 关闭）后，后台线程按周期自动执行
 运行时保留对账（与手动对账共用跨进程文件锁），记录 `auto_retention_*` 状态并在失败时降级健康检查。
+可选配置 `AUDIT_RETENTION_AUTO_OVERDUE_GRACE_SECONDS`（默认 300 秒）后，自动调度线程记录最近周期开始时间、
+最近耗时与下一周期截止时间；线程停止或下一周期超过截止时间加宽限期仍未完成时标记调度退化并降级健康检查。
 """
 
 from __future__ import annotations
@@ -79,6 +81,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 GENESIS_HASH = "0" * 64
 MAX_VERIFY_ERRORS = 20
 DEFAULT_AUDIT_MIN_FREE_BYTES = 64 * 1024 * 1024
+DEFAULT_AUTO_RETENTION_OVERDUE_GRACE_SECONDS = 300
 
 
 def _parse_nonnegative_int(raw: str | None) -> int:
@@ -99,6 +102,14 @@ _PATH_LOCKS_GUARD = threading.Lock()
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _utc_from_epoch(epoch: float) -> str:
+    return (
+        datetime.fromtimestamp(epoch, timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def sanitize_request_id(value: str | None) -> str:
@@ -447,6 +458,7 @@ class AuditLog:
         retention_max_bytes: int | None = None,
         retention_max_age_seconds: int | None = None,
         retention_auto_interval_seconds: int | None = None,
+        retention_auto_overdue_grace_seconds: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -469,6 +481,17 @@ class AuditLog:
                 os.getenv("AUDIT_RETENTION_AUTO_INTERVAL_SECONDS")
             )
         self.auto_retention_interval_seconds = max(0, int(retention_auto_interval_seconds))
+        if retention_auto_overdue_grace_seconds is None:
+            raw_grace = os.getenv("AUDIT_RETENTION_AUTO_OVERDUE_GRACE_SECONDS")
+            if raw_grace is None or not raw_grace.strip():
+                retention_auto_overdue_grace_seconds = (
+                    DEFAULT_AUTO_RETENTION_OVERDUE_GRACE_SECONDS
+                )
+            else:
+                retention_auto_overdue_grace_seconds = _parse_nonnegative_int(raw_grace)
+        self.auto_retention_overdue_grace_seconds = max(
+            0, int(retention_auto_overdue_grace_seconds)
+        )
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
         self.retention_error: str | None = None
@@ -511,6 +534,12 @@ class AuditLog:
         self.auto_retention_manifest_updated = False
         self.auto_retention_manifest_updates = 0
         self.auto_retention_error: str | None = None
+        self.auto_retention_scheduler_started_at: str | None = None
+        self.auto_retention_last_started_at: str | None = None
+        self.auto_retention_last_duration_seconds: float | None = None
+        self._auto_retention_next_run_at: str | None = None
+        self._auto_retention_next_run_monotonic: float | None = None
+        self._auto_retention_started = False
         self._auto_retention_stop: threading.Event | None = None
         self._auto_retention_thread: threading.Thread | None = None
         self._auto_retention_lock = threading.Lock()
@@ -1000,8 +1029,22 @@ class AuditLog:
             self._revocation_stat_sig = signature
             self._set_revocation_error(f"invalid audit revocation list: {exc}", signature)
 
-    def refresh_revocation_list(self) -> None:
-        """检测签名吊销列表文件变更并热重载；未配置时为空操作。"""
+    def refresh_revocation_list(self, *, nonblocking: bool = False) -> None:
+        """检测签名吊销列表文件变更并热重载；未配置时为空操作。
+
+        status/health 路径使用 nonblocking=True：当审计线程持 _crypto_lock 阻塞在
+        文件锁/慢 I/O 上时跳过本轮刷新，避免看门狗观测接口一起被阻塞。
+        """
+        if self.revocation_list_path is None or self.revocation_authority_public_key is None:
+            return
+        if nonblocking:
+            if not self._crypto_lock.acquire(blocking=False):
+                return
+            try:
+                self._refresh_revocation_list_locked()
+            finally:
+                self._crypto_lock.release()
+            return
         with self._crypto_lock:
             self._refresh_revocation_list_locked()
 
@@ -1017,7 +1060,13 @@ class AuditLog:
             return "hmac-sha256"
         return "none"
 
-    def _is_healthy(self, consecutive_failures: int, *, disk_low: bool = False) -> bool:
+    def _is_healthy(
+        self,
+        consecutive_failures: int,
+        *,
+        disk_low: bool = False,
+        auto_retention_degraded: bool = False,
+    ) -> bool:
         if self._misconfigured or self.revocation_list_error:
             return False
         if self.startup_retention_error:
@@ -1025,6 +1074,8 @@ class AuditLog:
         if self.manual_retention_error:
             return False
         if self.auto_retention_error:
+            return False
+        if auto_retention_degraded:
             return False
         if self.path is None:
             return True
@@ -1049,7 +1100,7 @@ class AuditLog:
 
     def status(self) -> dict[str, Any]:
         """返回进程内审计运行时状态（不含路径与密钥，不扫描审计日志）。"""
-        self.refresh_revocation_list()
+        self.refresh_revocation_list(nonblocking=True)
         disk_free_bytes: int | None = None
         disk_low = False
         if self.enabled and self.path is not None:
@@ -1099,8 +1150,37 @@ class AuditLog:
             auto_retention_manifest_updated = self.auto_retention_manifest_updated
             auto_retention_manifest_updates = self.auto_retention_manifest_updates
             auto_retention_error = self.auto_retention_error
+            auto_retention_scheduler_started_at = self.auto_retention_scheduler_started_at
+            auto_retention_last_started_at = self.auto_retention_last_started_at
+            auto_retention_last_duration_seconds = self.auto_retention_last_duration_seconds
+            auto_retention_next_run_at = self._auto_retention_next_run_at
+            auto_retention_next_run_monotonic = self._auto_retention_next_run_monotonic
+            auto_retention_started = self._auto_retention_started
             retention_pruned_segments = self.retention_pruned_segments
             retention_pruned_bytes = self.retention_pruned_bytes
+        auto_expected = bool(
+            self.auto_retention_interval_seconds > 0
+            and self.path is not None
+            and self.enabled
+        )
+        with self._auto_retention_lock:
+            auto_running = bool(
+                self._auto_retention_thread is not None
+                and self._auto_retention_thread.is_alive()
+            )
+        auto_overdue = bool(
+            auto_expected
+            and auto_retention_started
+            and auto_retention_next_run_monotonic is not None
+            and time.monotonic()
+            > auto_retention_next_run_monotonic
+            + self.auto_retention_overdue_grace_seconds
+        )
+        auto_degraded = bool(
+            auto_expected
+            and auto_retention_started
+            and (not auto_running or auto_overdue)
+        )
         retention_archived_bytes: int | None = 0
         if self.enabled and self.path is not None:
             try:
@@ -1131,7 +1211,11 @@ class AuditLog:
         return {
             "enabled": self.enabled,
             "configured": self.path is not None,
-            "healthy": self._is_healthy(consecutive_failures, disk_low=disk_low),
+            "healthy": self._is_healthy(
+                consecutive_failures,
+                disk_low=disk_low,
+                auto_retention_degraded=auto_degraded,
+            ),
             "fail_closed": self.fail_closed,
             "algorithm": self.algorithm,
             "signature_algorithm": self.signature_algorithm,
@@ -1205,10 +1289,15 @@ class AuditLog:
             "manual_retention_error": manual_retention_error,
             "auto_retention_enabled": bool(self.auto_retention_interval_seconds > 0),
             "auto_retention_interval_seconds": self.auto_retention_interval_seconds,
-            "auto_retention_scheduler_running": bool(
-                self._auto_retention_thread is not None
-                and self._auto_retention_thread.is_alive()
-            ),
+            "auto_retention_scheduler_expected": auto_expected,
+            "auto_retention_scheduler_running": auto_running,
+            "auto_retention_scheduler_degraded": auto_degraded,
+            "auto_retention_scheduler_started_at": auto_retention_scheduler_started_at,
+            "auto_retention_overdue": auto_overdue,
+            "auto_retention_overdue_grace_seconds": self.auto_retention_overdue_grace_seconds,
+            "auto_retention_last_started_at": auto_retention_last_started_at,
+            "auto_retention_last_duration_seconds": auto_retention_last_duration_seconds,
+            "auto_retention_next_run_at": auto_retention_next_run_at,
             "auto_retention_runs": auto_retention_runs,
             "auto_retention_failures": auto_retention_failures,
             "auto_retention_consecutive_failures": auto_retention_consecutive_failures,
@@ -2295,15 +2384,43 @@ class AuditLog:
         )
         return result
 
+    def _schedule_auto_retention_next_run(self, delay: float) -> None:
+        """记录下一周期截止时间（单调时钟用于看门狗，墙钟仅用于状态展示）。"""
+        safe_delay = max(0.0, float(delay))
+        next_monotonic = time.monotonic() + safe_delay
+        next_at = _utc_from_epoch(time.time() + safe_delay)
+        with self._stats_lock:
+            self._auto_retention_next_run_monotonic = next_monotonic
+            self._auto_retention_next_run_at = next_at
+
+    def _clear_auto_retention_next_run(self) -> None:
+        with self._stats_lock:
+            self._auto_retention_next_run_monotonic = None
+            self._auto_retention_next_run_at = None
+
     def _auto_retention_loop(self, stop_event: threading.Event) -> None:
-        """周期自动对账线程主体：等待间隔后执行一次对账，失败记录后继续等待下一周期。"""
+        """周期自动对账线程主体：等待间隔后执行一次对账，失败记录后继续等待下一周期。
+
+        每轮记录周期开始时间与耗时；下一周期截止时间由启动时和上一轮结束后写入，
+        对账阻塞期间保留本轮原定截止时间，供 status/健康检查计算 overdue。
+        """
         while not stop_event.wait(self.auto_retention_interval_seconds):
+            started_mono = time.monotonic()
+            with self._stats_lock:
+                self.auto_retention_last_started_at = utc_now()
             try:
                 self.auto_reconcile_retention()
             except AuditRetentionError:
-                continue
+                pass
             except Exception as exc:  # pragma: no cover - 防御性兜底，避免后台线程静默退出
                 logger.error("audit auto retention loop unexpected error: %s", exc)
+            finally:
+                duration = max(0.0, time.monotonic() - started_mono)
+                with self._stats_lock:
+                    self.auto_retention_last_duration_seconds = round(duration, 6)
+            if stop_event.is_set():
+                break
+            self._schedule_auto_retention_next_run(self.auto_retention_interval_seconds)
 
     def start_auto_retention_scheduler(self) -> bool:
         """按配置启动周期自动对账后台守护线程；未启用、未配置路径或已运行时返回 False。"""
@@ -2324,10 +2441,25 @@ class AuditLog:
             )
             self._auto_retention_stop = stop_event
             self._auto_retention_thread = thread
-            thread.start()
+            self._schedule_auto_retention_next_run(self.auto_retention_interval_seconds)
+            with self._stats_lock:
+                self._auto_retention_started = True
+                self.auto_retention_scheduler_started_at = utc_now()
+            try:
+                thread.start()
+            except Exception:
+                self._auto_retention_stop = None
+                self._auto_retention_thread = None
+                with self._stats_lock:
+                    self._auto_retention_started = False
+                    self.auto_retention_scheduler_started_at = None
+                self._clear_auto_retention_next_run()
+                raise
         logger.info(
-            "audit auto retention scheduler started: interval_seconds=%d",
+            "audit auto retention scheduler started: interval_seconds=%d "
+            "overdue_grace_seconds=%d",
             self.auto_retention_interval_seconds,
+            self.auto_retention_overdue_grace_seconds,
         )
         return True
 
@@ -2341,10 +2473,12 @@ class AuditLog:
             stop_event.set()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout)
-        with self._auto_retention_lock:
-            if self._auto_retention_thread is thread:
-                self._auto_retention_thread = None
         stopped = thread is None or not thread.is_alive()
+        with self._auto_retention_lock:
+            if stopped and self._auto_retention_thread is thread:
+                self._auto_retention_thread = None
+        if stopped:
+            self._clear_auto_retention_next_run()
         if stopped and thread is not None:
             logger.info("audit auto retention scheduler stopped")
         return stopped
