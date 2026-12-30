@@ -1,0 +1,59 @@
+{
+  "version": "0.23.0",
+  "generated_at": "2026-12-30T03:50:38Z",
+  "passed": true,
+  "passed_count": 10,
+  "total_count": 10,
+  "checks": [
+    {
+      "name": "production_stack_v0_23_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.23.0 mcp_image=ecommerce-compliance-mcp:0.23.0-mcp"
+    },
+    {
+      "name": "production_lock_timeout_defaults",
+      "passed": true,
+      "detail": "timeout=30 timeouts=0 last_wait=None"
+    },
+    {
+      "name": "production_lock_timeout_disabled_noop",
+      "passed": true,
+      "detail": "seq=9824->9824"
+    },
+    {
+      "name": "temp_lock_timeout_started_and_first_cycle",
+      "passed": true,
+      "detail": "runs=2 wait=0.00019 crypto=6e-06 instance=2e-06 file=0.000143 verify=True"
+    },
+    {
+      "name": "temp_lock_timeout_degrades_health",
+      "passed": true,
+      "detail": "healthy=False timeouts=1 failures=1 wait=1.000552 crypto=5e-06 instance=2e-06 file=1.000476 ready=503 health=degraded"
+    },
+    {
+      "name": "temp_lock_timeout_scheduler_keeps_retrying",
+      "passed": true,
+      "detail": "timeouts=1->2 failures=1->2"
+    },
+    {
+      "name": "temp_lock_timeout_recovery",
+      "passed": true,
+      "detail": "runs=5 timeouts=2 failures=2 last_wait=0.000175 crypto=7e-06 instance=2e-06 file=0.000128 ready=200"
+    },
+    {
+      "name": "temp_zero_lock_timeout_blocks_without_timeout",
+      "passed": true,
+      "detail": "runs=1->1 timeouts=0 last_wait=0.000321"
+    },
+    {
+      "name": "temp_zero_lock_timeout_completes_after_release",
+      "passed": true,
+      "detail": "runs=1->2 last_wait=3.311881 crypto=5e-06 instance=1e-06 file=3.311815 verify=True"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=c45911ea1cbd9b6f health=ok seq=9824->9824"
+    }
+  ]
+}
