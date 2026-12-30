@@ -1,0 +1,79 @@
+{
+  "version": "0.25.0",
+  "generated_at": "2026-12-30T05:08:08Z",
+  "passed": true,
+  "passed_count": 14,
+  "total_count": 14,
+  "checks": [
+    {
+      "name": "production_stack_v0_25_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.25.0 mcp_image=ecommerce-compliance-mcp:0.25.0-mcp"
+    },
+    {
+      "name": "production_history_defaults",
+      "passed": true,
+      "detail": "history_size=20 recent=0 recoveries=0"
+    },
+    {
+      "name": "production_history_disabled_noop",
+      "passed": true,
+      "detail": "seq=10828->10828"
+    },
+    {
+      "name": "temp_a_startup_history_size_logged",
+      "passed": true,
+      "detail": "scheduler_line=merce_compliance.audit audit auto retention scheduler started: interval_seconds=2 overdue_grace_seconds=60 jitter_seconds=1 backoff_max_seconds=8 history_size=3 api_line=e=3 audit_retention_manifest=False docs_enabled=False max_request_bytes=1048576 cors_origins=0 rate_limit_backend=memory"
+    },
+    {
+      "name": "temp_a_success_run_history_fields",
+      "passed": true,
+      "detail": "run=1 outcome=success duration=0.002708 lock_wait=0.000187"
+    },
+    {
+      "name": "temp_a_first_failure_history_and_last_failure",
+      "passed": true,
+      "detail": "runs=[2, 1] outcomes=['failure', 'success'] last_failure_at=2026-12-30T05:07:30.497Z"
+    },
+    {
+      "name": "temp_a_second_failure_history_bounded_by_size",
+      "passed": true,
+      "detail": "runs=[3, 2, 1] consecutive=[2, 1, 0]"
+    },
+    {
+      "name": "temp_a_ring_buffer_evicts_oldest_after_third_failure",
+      "passed": true,
+      "detail": "total_runs=4 retained=[4, 3, 2]"
+    },
+    {
+      "name": "temp_a_recovery_history_and_recoveries",
+      "passed": true,
+      "detail": "recovery_run=5 recoveries=1 last_failure_at=2026-12-30T05:07:45.366Z"
+    },
+    {
+      "name": "temp_a_consecutive_success_does_not_double_count_recovery",
+      "passed": true,
+      "detail": "runs=[6, 5, 4] outcomes=['success', 'success', 'failure'] recoveries=1"
+    },
+    {
+      "name": "temp_b_history_size_zero_disables_history_only",
+      "passed": true,
+      "detail": "scheduler_line=it audit auto retention scheduler started: interval_seconds=1 overdue_grace_seconds=60 jitter_seconds=0 backoff_max_seconds=0 history_size=0 api_line=manifest=False docs_enabled=False max_request_bytes=1048576 cors_origins=0 rate_limit_backend=memory"
+    },
+    {
+      "name": "temp_b_history_disabled_failure_observable",
+      "passed": true,
+      "detail": "failure_error=audit retention lock wait timed out after 1s"
+    },
+    {
+      "name": "temp_b_history_disabled_recovery_still_counted",
+      "passed": true,
+      "detail": "recoveries=1 entries=0.0"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=b9c24863fc8e8c6b health=ok seq=10828->10828"
+    }
+  ]
+}

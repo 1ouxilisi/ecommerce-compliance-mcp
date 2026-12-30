@@ -163,6 +163,7 @@ async def lifespan(app: FastAPI):
         "audit_retention_auto_lock_timeout_seconds=%d "
         "audit_retention_auto_jitter_seconds=%d "
         "audit_retention_auto_backoff_max_seconds=%d "
+        "audit_retention_auto_history_size=%d "
         "audit_retention_manifest=%s "
         "docs_enabled=%s max_request_bytes=%d "
         "cors_origins=%d rate_limit_backend=%s",
@@ -190,6 +191,7 @@ async def lifespan(app: FastAPI):
         app.state.audit.auto_retention_lock_timeout_seconds,
         app.state.audit.auto_retention_jitter_seconds,
         app.state.audit.auto_retention_backoff_max_seconds,
+        app.state.audit.auto_retention_history_size,
         bool(
             app.state.audit.retention_manifest_path is not None
             and app.state.audit.retention_manifest_path.exists()
@@ -435,6 +437,11 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "auto_retention_next_delay_seconds": 0.0,
         "auto_retention_last_jitter_seconds": 0.0,
         "auto_retention_backoff_active": False,
+        "auto_retention_history_size": 0,
+        "auto_retention_recent_runs": [],
+        "auto_retention_recoveries": 0,
+        "auto_retention_last_failure_at": None,
+        "auto_retention_last_failure_error": None,
         "auto_retention_scheduler_running": False,
         "auto_retention_scheduler_degraded": False,
         "auto_retention_overdue": False,
@@ -644,6 +651,15 @@ async def metrics_endpoint(request: Request) -> PlainTextResponse:
         "# HELP ecommerce_compliance_audit_auto_retention_backoff_active Whether the currently scheduled automatic retention wait uses failure backoff.",
         "# TYPE ecommerce_compliance_audit_auto_retention_backoff_active gauge",
         f"ecommerce_compliance_audit_auto_retention_backoff_active {int(bool(audit_status.get('auto_retention_backoff_active', False)))}",
+        "# HELP ecommerce_compliance_audit_auto_retention_history_size Configured maximum number of recent automatic retention runs kept in memory (0 disables history).",
+        "# TYPE ecommerce_compliance_audit_auto_retention_history_size gauge",
+        f"ecommerce_compliance_audit_auto_retention_history_size {int(audit_status.get('auto_retention_history_size', 0) or 0)}",
+        "# HELP ecommerce_compliance_audit_auto_retention_history_entries Number of automatic retention run history entries currently buffered in this process.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_history_entries gauge",
+        f"ecommerce_compliance_audit_auto_retention_history_entries {len(audit_status.get('auto_retention_recent_runs') or [])}",
+        "# HELP ecommerce_compliance_audit_auto_retention_recoveries_total Automatic retention recoveries after one or more consecutive failures in this process.",
+        "# TYPE ecommerce_compliance_audit_auto_retention_recoveries_total counter",
+        f"ecommerce_compliance_audit_auto_retention_recoveries_total {int(audit_status.get('auto_retention_recoveries', 0) or 0)}",
         "# HELP ecommerce_compliance_audit_auto_retention_lock_timeout_seconds Configured maximum seconds the automatic retention scheduler waits for the audit lock before timing out (0 disables).",
         "# TYPE ecommerce_compliance_audit_auto_retention_lock_timeout_seconds gauge",
         f"ecommerce_compliance_audit_auto_retention_lock_timeout_seconds {int(audit_status.get('auto_retention_lock_timeout_seconds', 0) or 0)}",

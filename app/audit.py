@@ -32,6 +32,9 @@ fsync 失败时回滚本次未同步的追加并计入写入失败（失败关�
 在基础间隔上叠加 `[0, J]` 随机抖动，降低多进程同时唤醒争用；可选配置
 `AUDIT_RETENTION_AUTO_BACKOFF_MAX_SECONDS`（非负整数秒，默认 0 关闭）后，连续失败后的下一次等待
 按 `interval * 2^(连续失败次数)` 指数退避并以上限截断，成功对账后恢复基础间隔。
+可选配置 `AUDIT_RETENTION_AUTO_HISTORY_SIZE`（非负整数，默认 20，最大 200，0 关闭）后，
+在进程内保留最近 N 次自动对账运行结果（按完成时间由新到旧），并记录失败恢复次数、
+最近失败时间与错误；失败恢复后错误字段清空，但最近失败信息与历史仍保留。
 """
 
 from __future__ import annotations
@@ -96,6 +99,8 @@ MAX_VERIFY_ERRORS = 20
 DEFAULT_AUDIT_MIN_FREE_BYTES = 64 * 1024 * 1024
 DEFAULT_AUTO_RETENTION_OVERDUE_GRACE_SECONDS = 300
 DEFAULT_AUTO_RETENTION_LOCK_TIMEOUT_SECONDS = 30
+DEFAULT_AUTO_RETENTION_HISTORY_SIZE = 20
+MAX_AUTO_RETENTION_HISTORY_SIZE = 200
 _LOCK_BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
 
 
@@ -574,6 +579,7 @@ class AuditLog:
         retention_auto_lock_timeout_seconds: int | None = None,
         retention_auto_jitter_seconds: int | None = None,
         retention_auto_backoff_max_seconds: int | None = None,
+        retention_auto_history_size: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -632,6 +638,16 @@ class AuditLog:
         self.auto_retention_backoff_max_seconds = max(
             0, int(retention_auto_backoff_max_seconds)
         )
+        if retention_auto_history_size is None:
+            raw_history_size = os.getenv("AUDIT_RETENTION_AUTO_HISTORY_SIZE")
+            if raw_history_size is None or not raw_history_size.strip():
+                retention_auto_history_size = DEFAULT_AUTO_RETENTION_HISTORY_SIZE
+            else:
+                retention_auto_history_size = _parse_nonnegative_int(raw_history_size)
+        self.auto_retention_history_size = min(
+            MAX_AUTO_RETENTION_HISTORY_SIZE,
+            max(0, int(retention_auto_history_size)),
+        )
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
         self.retention_error: str | None = None
@@ -683,6 +699,12 @@ class AuditLog:
         self.auto_retention_last_instance_lock_wait_seconds: float | None = None
         self.auto_retention_last_file_lock_wait_seconds: float | None = None
         self.auto_retention_last_jitter_seconds: float | None = None
+        self.auto_retention_recoveries = 0
+        self.auto_retention_last_failure_at: str | None = None
+        self.auto_retention_last_failure_error: str | None = None
+        self._auto_retention_history: deque[dict[str, Any]] = deque(
+            maxlen=self.auto_retention_history_size
+        )
         self._auto_retention_next_run_at: str | None = None
         self._auto_retention_next_run_monotonic: float | None = None
         self._auto_retention_next_delay_seconds: float | None = None
@@ -1313,6 +1335,12 @@ class AuditLog:
                 self.auto_retention_last_file_lock_wait_seconds
             )
             auto_retention_last_jitter_seconds = self.auto_retention_last_jitter_seconds
+            auto_retention_recoveries = self.auto_retention_recoveries
+            auto_retention_last_failure_at = self.auto_retention_last_failure_at
+            auto_retention_last_failure_error = self.auto_retention_last_failure_error
+            auto_retention_recent_runs = [
+                dict(item) for item in reversed(self._auto_retention_history)
+            ]
             auto_retention_next_run_at = self._auto_retention_next_run_at
             auto_retention_next_run_monotonic = self._auto_retention_next_run_monotonic
             auto_retention_next_delay_seconds = self._auto_retention_next_delay_seconds
@@ -1468,6 +1496,11 @@ class AuditLog:
             "auto_retention_last_instance_lock_wait_seconds": auto_retention_last_instance_lock_wait_seconds,
             "auto_retention_last_file_lock_wait_seconds": auto_retention_last_file_lock_wait_seconds,
             "auto_retention_last_jitter_seconds": auto_retention_last_jitter_seconds,
+            "auto_retention_history_size": self.auto_retention_history_size,
+            "auto_retention_recent_runs": auto_retention_recent_runs,
+            "auto_retention_recoveries": auto_retention_recoveries,
+            "auto_retention_last_failure_at": auto_retention_last_failure_at,
+            "auto_retention_last_failure_error": auto_retention_last_failure_error,
             "auto_retention_next_run_at": auto_retention_next_run_at,
             "auto_retention_next_delay_seconds": auto_retention_next_delay_seconds,
             "auto_retention_backoff_active": auto_retention_backoff_active,
@@ -2416,6 +2449,48 @@ class AuditLog:
         )
         return result
 
+    def _append_auto_retention_history_locked(
+        self,
+        *,
+        run: int,
+        started_at: str,
+        finished_at: str,
+        duration_seconds: float,
+        outcome: str,
+        changed: bool,
+        pruned_segments: int,
+        pruned_bytes: int,
+        manifest_updated: bool,
+        lock_wait_seconds: float | None,
+        lock_timed_out: bool,
+        consecutive_failures: int,
+        error: str | None,
+    ) -> None:
+        """在持有 ``_stats_lock`` 时追加一条有界自动对账运行历史。"""
+        if self.auto_retention_history_size <= 0:
+            return
+        self._auto_retention_history.append(
+            {
+                "run": run,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "duration_seconds": round(max(0.0, float(duration_seconds)), 6),
+                "outcome": outcome,
+                "changed": bool(changed),
+                "pruned_segments": int(pruned_segments),
+                "pruned_bytes": int(pruned_bytes),
+                "manifest_updated": bool(manifest_updated),
+                "lock_wait_seconds": (
+                    None
+                    if lock_wait_seconds is None
+                    else round(max(0.0, float(lock_wait_seconds)), 6)
+                ),
+                "lock_timed_out": bool(lock_timed_out),
+                "consecutive_failures": int(consecutive_failures),
+                "error": error,
+            }
+        )
+
     def auto_reconcile_retention(self) -> dict[str, Any]:
         """按当前配置执行一次周期自动保留对账，并记录 ``auto_retention_*`` 状态。
 
@@ -2429,6 +2504,8 @@ class AuditLog:
             "max_age_seconds": self.retention_max_age_seconds,
             "enabled": self._retention_policy_enabled(),
         }
+        attempt_started_at = utc_now()
+        attempt_started_mono = time.monotonic()
         if self.path is None or self.retention_manifest_path is None or self._lock_path is None:
             return {
                 "checked_at": utc_now(),
@@ -2468,6 +2545,10 @@ class AuditLog:
             lock_stage_waits: dict[str, float | None] | None = None,
         ) -> None:
             manifest_updated = _manifest_signature() != manifest_before
+            finished_at = utc_now()
+            duration_seconds = round(
+                max(0.0, time.monotonic() - attempt_started_mono), 6
+            )
             with self._stats_lock:
                 pruned_segments = self.retention_pruned_segments - before_segments
                 pruned_bytes = self.retention_pruned_bytes - before_bytes
@@ -2475,10 +2556,11 @@ class AuditLog:
                 self.auto_retention_failures += 1
                 self.auto_retention_consecutive_failures += 1
                 self.auto_retention_checked = True
-                self.auto_retention_checked_at = utc_now()
-                self.auto_retention_changed = bool(
+                self.auto_retention_checked_at = finished_at
+                changed = bool(
                     manifest_updated or pruned_segments > 0 or pruned_bytes > 0
                 )
+                self.auto_retention_changed = changed
                 self.auto_retention_pruned_segments = pruned_segments
                 self.auto_retention_pruned_bytes = pruned_bytes
                 self.auto_retention_manifest_updated = manifest_updated
@@ -2501,6 +2583,23 @@ class AuditLog:
                         "file"
                     )
                 self.auto_retention_error = message
+                self.auto_retention_last_failure_at = finished_at
+                self.auto_retention_last_failure_error = message
+                self._append_auto_retention_history_locked(
+                    run=self.auto_retention_runs,
+                    started_at=attempt_started_at,
+                    finished_at=finished_at,
+                    duration_seconds=duration_seconds,
+                    outcome="failure",
+                    changed=changed,
+                    pruned_segments=pruned_segments,
+                    pruned_bytes=pruned_bytes,
+                    manifest_updated=manifest_updated,
+                    lock_wait_seconds=lock_wait_seconds,
+                    lock_timed_out=lock_timed_out,
+                    consecutive_failures=self.auto_retention_consecutive_failures,
+                    error=message,
+                )
 
         if self.retention_error:
             message = self.retention_error
@@ -2600,11 +2699,17 @@ class AuditLog:
             raise AuditRetentionError(message) from exc
 
         checked_at = utc_now()
+        duration_seconds = round(
+            max(0.0, time.monotonic() - attempt_started_mono), 6
+        )
         with self._stats_lock:
             pruned_segments = self.retention_pruned_segments - before_segments
             pruned_bytes = self.retention_pruned_bytes - before_bytes
+            previous_consecutive_failures = self.auto_retention_consecutive_failures
             self.auto_retention_runs += 1
             self.auto_retention_consecutive_failures = 0
+            if previous_consecutive_failures > 0:
+                self.auto_retention_recoveries += 1
             self.auto_retention_checked = True
             self.auto_retention_checked_at = checked_at
             self.auto_retention_succeeded_at = checked_at
@@ -2622,6 +2727,21 @@ class AuditLog:
             ]
             self.auto_retention_last_file_lock_wait_seconds = lock_stage_waits["file"]
             self.auto_retention_error = None
+            self._append_auto_retention_history_locked(
+                run=self.auto_retention_runs,
+                started_at=attempt_started_at,
+                finished_at=checked_at,
+                duration_seconds=duration_seconds,
+                outcome="success",
+                changed=changed,
+                pruned_segments=pruned_segments,
+                pruned_bytes=pruned_bytes,
+                manifest_updated=manifest_updated,
+                lock_wait_seconds=lock_wait_seconds,
+                lock_timed_out=False,
+                consecutive_failures=0,
+                error=None,
+            )
         result = {
             "checked_at": checked_at,
             "available": True,
@@ -2775,11 +2895,13 @@ class AuditLog:
                 raise
         logger.info(
             "audit auto retention scheduler started: interval_seconds=%d "
-            "overdue_grace_seconds=%d jitter_seconds=%d backoff_max_seconds=%d",
+            "overdue_grace_seconds=%d jitter_seconds=%d backoff_max_seconds=%d "
+            "history_size=%d",
             self.auto_retention_interval_seconds,
             self.auto_retention_overdue_grace_seconds,
             self.auto_retention_jitter_seconds,
             self.auto_retention_backoff_max_seconds,
+            self.auto_retention_history_size,
         )
         return True
 

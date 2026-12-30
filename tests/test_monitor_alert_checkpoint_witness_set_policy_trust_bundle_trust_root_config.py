@@ -528,7 +528,7 @@ def test_receiver_trust_root_config_startup_health_and_fail_closed(
         state_bytes = state_path.read_bytes()
         status, health = app_prev.health()
         assert status == 200
-        assert health["service_version"] == "0.24.0"
+        assert health["service_version"] == "0.25.0"
         assert health["witness_set_policy_trust_bundle_valid"] is True
         assert (
             health["witness_set_policy_trust_bundle_trust_root_trust_mode"]
