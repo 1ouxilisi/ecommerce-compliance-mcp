@@ -35,6 +35,8 @@ fsync 失败时回滚本次未同步的追加并计入写入失败（失败关�
 可选配置 `AUDIT_RETENTION_AUTO_HISTORY_SIZE`（非负整数，默认 20，最大 200，0 关闭）后，
 在进程内保留最近 N 次自动对账运行结果（按完成时间由新到旧），并记录失败恢复次数、
 最近失败时间与错误；失败恢复后错误字段清空，但最近失败信息与历史仍保留。
+运行时可通过 `pause_auto_retention_scheduler()` / `resume_auto_retention_scheduler()` 暂停与恢复调度：
+暂停时清空下一周期截止时间并保留后台线程，看门狗不误报 overdue/降级；恢复时按当前退避与抖动重新计算下一周期。
 """
 
 from __future__ import annotations
@@ -702,6 +704,11 @@ class AuditLog:
         self.auto_retention_recoveries = 0
         self.auto_retention_last_failure_at: str | None = None
         self.auto_retention_last_failure_error: str | None = None
+        self.auto_retention_paused = False
+        self.auto_retention_paused_at: str | None = None
+        self.auto_retention_last_resumed_at: str | None = None
+        self.auto_retention_pauses = 0
+        self.auto_retention_resumes = 0
         self._auto_retention_history: deque[dict[str, Any]] = deque(
             maxlen=self.auto_retention_history_size
         )
@@ -713,6 +720,8 @@ class AuditLog:
         self._auto_retention_stop: threading.Event | None = None
         self._auto_retention_thread: threading.Thread | None = None
         self._auto_retention_lock = threading.Lock()
+        self._auto_retention_cond = threading.Condition()
+        self._auto_retention_control_seq = 0
         raw_anchor = anchor_path if anchor_path is not None else os.getenv("AUDIT_ANCHOR_PATH", "")
         self.anchor_path: Path | None = Path(raw_anchor.strip()).expanduser() if raw_anchor.strip() else None
         raw_anchor_history = (
@@ -1338,6 +1347,11 @@ class AuditLog:
             auto_retention_recoveries = self.auto_retention_recoveries
             auto_retention_last_failure_at = self.auto_retention_last_failure_at
             auto_retention_last_failure_error = self.auto_retention_last_failure_error
+            auto_retention_paused = self.auto_retention_paused
+            auto_retention_paused_at = self.auto_retention_paused_at
+            auto_retention_last_resumed_at = self.auto_retention_last_resumed_at
+            auto_retention_pauses = self.auto_retention_pauses
+            auto_retention_resumes = self.auto_retention_resumes
             auto_retention_recent_runs = [
                 dict(item) for item in reversed(self._auto_retention_history)
             ]
@@ -1361,6 +1375,7 @@ class AuditLog:
         auto_overdue = bool(
             auto_expected
             and auto_retention_started
+            and not auto_retention_paused
             and auto_retention_next_run_monotonic is not None
             and time.monotonic()
             > auto_retention_next_run_monotonic
@@ -1484,6 +1499,11 @@ class AuditLog:
             "auto_retention_scheduler_expected": auto_expected,
             "auto_retention_scheduler_running": auto_running,
             "auto_retention_scheduler_degraded": auto_degraded,
+            "auto_retention_paused": auto_retention_paused,
+            "auto_retention_paused_at": auto_retention_paused_at,
+            "auto_retention_last_resumed_at": auto_retention_last_resumed_at,
+            "auto_retention_pauses": auto_retention_pauses,
+            "auto_retention_resumes": auto_retention_resumes,
             "auto_retention_scheduler_started_at": auto_retention_scheduler_started_at,
             "auto_retention_overdue": auto_overdue,
             "auto_retention_overdue_grace_seconds": self.auto_retention_overdue_grace_seconds,
@@ -2813,21 +2833,184 @@ class AuditLog:
             self._auto_retention_next_delay_seconds = None
             self._auto_retention_backoff_active = False
 
+    def _auto_retention_control_payload_locked(
+        self,
+        *,
+        available: bool,
+        changed: bool,
+        reason: str,
+        scheduler_running: bool,
+    ) -> dict[str, Any]:
+        """调用方需持有 `_stats_lock`，组装暂停/恢复接口响应。"""
+        return {
+            "available": available,
+            "changed": changed,
+            "reason": reason,
+            "scheduler_running": scheduler_running,
+            "paused": self.auto_retention_paused,
+            "paused_at": self.auto_retention_paused_at,
+            "last_resumed_at": self.auto_retention_last_resumed_at,
+            "pauses": self.auto_retention_pauses,
+            "resumes": self.auto_retention_resumes,
+            "next_run_at": self._auto_retention_next_run_at,
+            "next_delay_seconds": self._auto_retention_next_delay_seconds,
+            "backoff_active": self._auto_retention_backoff_active,
+        }
+
+    def pause_auto_retention_scheduler(self) -> dict[str, Any]:
+        """暂停运行中的自动对账调度：清空下一周期截止时间，线程保留等待恢复。"""
+        if not (
+            self.auto_retention_interval_seconds > 0
+            and self.path is not None
+            and self.enabled
+        ):
+            with self._stats_lock:
+                return self._auto_retention_control_payload_locked(
+                    available=False,
+                    changed=False,
+                    reason="automatic retention scheduler not enabled",
+                    scheduler_running=False,
+                )
+        with self._auto_retention_lock:
+            thread = self._auto_retention_thread
+            running = bool(thread is not None and thread.is_alive())
+            if not running:
+                with self._stats_lock:
+                    return self._auto_retention_control_payload_locked(
+                        available=False,
+                        changed=False,
+                        reason="automatic retention scheduler not running",
+                        scheduler_running=False,
+                    )
+            with self._stats_lock:
+                if self.auto_retention_paused:
+                    data = self._auto_retention_control_payload_locked(
+                        available=True,
+                        changed=False,
+                        reason="already paused",
+                        scheduler_running=True,
+                    )
+                    changed = False
+                else:
+                    self.auto_retention_paused = True
+                    self.auto_retention_paused_at = utc_now()
+                    self.auto_retention_pauses += 1
+                    self._auto_retention_next_run_monotonic = None
+                    self._auto_retention_next_run_at = None
+                    self._auto_retention_next_delay_seconds = None
+                    self._auto_retention_backoff_active = False
+                    data = self._auto_retention_control_payload_locked(
+                        available=True,
+                        changed=True,
+                        reason="paused",
+                        scheduler_running=True,
+                    )
+                    changed = True
+            if changed:
+                with self._auto_retention_cond:
+                    self._auto_retention_control_seq += 1
+                    self._auto_retention_cond.notify_all()
+        if changed:
+            logger.info("audit auto retention scheduler paused")
+        return data
+
+    def resume_auto_retention_scheduler(self) -> dict[str, Any]:
+        """恢复已暂停的自动对账调度：按当前退避与抖动重新计算下一周期并唤醒等待。"""
+        if not (
+            self.auto_retention_interval_seconds > 0
+            and self.path is not None
+            and self.enabled
+        ):
+            with self._stats_lock:
+                return self._auto_retention_control_payload_locked(
+                    available=False,
+                    changed=False,
+                    reason="automatic retention scheduler not enabled",
+                    scheduler_running=False,
+                )
+        with self._auto_retention_lock:
+            thread = self._auto_retention_thread
+            running = bool(thread is not None and thread.is_alive())
+            if not running:
+                with self._stats_lock:
+                    return self._auto_retention_control_payload_locked(
+                        available=False,
+                        changed=False,
+                        reason="automatic retention scheduler not running",
+                        scheduler_running=False,
+                    )
+            with self._stats_lock:
+                was_paused = self.auto_retention_paused
+                if not was_paused:
+                    data = self._auto_retention_control_payload_locked(
+                        available=True,
+                        changed=False,
+                        reason="not paused",
+                        scheduler_running=True,
+                    )
+                else:
+                    self.auto_retention_paused = False
+                    self.auto_retention_paused_at = None
+                    self.auto_retention_last_resumed_at = utc_now()
+                    self.auto_retention_resumes += 1
+                    data = {}
+            if was_paused:
+                next_delay, jitter_seconds, backoff_active = (
+                    self._compute_auto_retention_delay()
+                )
+                self._schedule_auto_retention_next_run(
+                    next_delay,
+                    jitter_seconds=jitter_seconds,
+                    backoff_active=backoff_active,
+                )
+                with self._stats_lock:
+                    data = self._auto_retention_control_payload_locked(
+                        available=True,
+                        changed=True,
+                        reason="resumed",
+                        scheduler_running=True,
+                    )
+                with self._auto_retention_cond:
+                    self._auto_retention_control_seq += 1
+                    self._auto_retention_cond.notify_all()
+        if was_paused:
+            logger.info(
+                "audit auto retention scheduler resumed: next_delay_seconds=%.6f "
+                "backoff_active=%s",
+                next_delay,
+                backoff_active,
+            )
+        return data
+
     def _auto_retention_loop(self, stop_event: threading.Event) -> None:
         """周期自动对账线程主体：等待间隔后执行一次对账，失败记录后继续等待下一周期。
 
-        每轮记录周期开始时间与耗时；下一周期截止时间由启动时和上一轮结束后写入，
-        对账阻塞期间保留本轮原定截止时间，供 status/健康检查计算 overdue。
-        失败后按连续失败次数计算指数退避（可由上限截断），成功后退避自动清零；
-        每次调度等待可叠加随机抖动。
+        支持运行时暂停/恢复：暂停时线程在条件变量上等待，不执行对账也不触发
+        overdue/降级；恢复后按重新调度的截止时间继续。失败后按连续失败次数计算
+        指数退避（可由上限截断），成功后退避自动清零；每次调度等待可叠加随机抖动。
         """
-        while True:
-            with self._stats_lock:
-                delay = self._auto_retention_next_delay_seconds
-            if delay is None:
-                delay = float(self.auto_retention_interval_seconds)
-            if stop_event.wait(max(0.0, float(delay))):
-                break
+        while not stop_event.is_set():
+            with self._auto_retention_cond:
+                while True:
+                    if stop_event.is_set():
+                        return
+                    with self._stats_lock:
+                        paused = self.auto_retention_paused
+                        deadline = self._auto_retention_next_run_monotonic
+                    if paused:
+                        self._auto_retention_cond.wait()
+                        continue
+                    if deadline is None:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    seq = self._auto_retention_control_seq
+                    self._auto_retention_cond.wait(remaining)
+                    if stop_event.is_set():
+                        return
+                    if self._auto_retention_control_seq != seq:
+                        continue
             started_mono = time.monotonic()
             with self._stats_lock:
                 self.auto_retention_last_started_at = utc_now()
@@ -2843,14 +3026,19 @@ class AuditLog:
                     self.auto_retention_last_duration_seconds = round(duration, 6)
             if stop_event.is_set():
                 break
-            next_delay, jitter_seconds, backoff_active = (
-                self._compute_auto_retention_delay()
-            )
-            self._schedule_auto_retention_next_run(
-                next_delay,
-                jitter_seconds=jitter_seconds,
-                backoff_active=backoff_active,
-            )
+            with self._auto_retention_lock:
+                with self._stats_lock:
+                    paused = self.auto_retention_paused
+                if paused:
+                    continue
+                next_delay, jitter_seconds, backoff_active = (
+                    self._compute_auto_retention_delay()
+                )
+                self._schedule_auto_retention_next_run(
+                    next_delay,
+                    jitter_seconds=jitter_seconds,
+                    backoff_active=backoff_active,
+                )
 
     def start_auto_retention_scheduler(self) -> bool:
         """按配置启动周期自动对账后台守护线程；未启用、未配置路径或已运行时返回 False。"""
@@ -2869,6 +3057,9 @@ class AuditLog:
                 name="audit-retention-auto",
                 daemon=True,
             )
+            with self._stats_lock:
+                self.auto_retention_paused = False
+                self.auto_retention_paused_at = None
             self._auto_retention_stop = stop_event
             self._auto_retention_thread = thread
             initial_delay, initial_jitter, initial_backoff = (
@@ -2891,6 +3082,8 @@ class AuditLog:
                     self._auto_retention_started = False
                     self.auto_retention_scheduler_started_at = None
                     self.auto_retention_last_jitter_seconds = None
+                    self.auto_retention_paused = False
+                    self.auto_retention_paused_at = None
                 self._clear_auto_retention_next_run()
                 raise
         logger.info(
@@ -2913,6 +3106,9 @@ class AuditLog:
             self._auto_retention_stop = None
         if stop_event is not None:
             stop_event.set()
+        with self._auto_retention_cond:
+            self._auto_retention_control_seq += 1
+            self._auto_retention_cond.notify_all()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout)
         stopped = thread is None or not thread.is_alive()
@@ -2921,6 +3117,9 @@ class AuditLog:
                 self._auto_retention_thread = None
         if stopped:
             self._clear_auto_retention_next_run()
+            with self._stats_lock:
+                self.auto_retention_paused = False
+                self.auto_retention_paused_at = None
         if stopped and thread is not None:
             logger.info("audit auto retention scheduler stopped")
         return stopped

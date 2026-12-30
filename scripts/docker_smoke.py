@@ -135,7 +135,7 @@ def build(docker: str, target: str, image: str) -> None:
             "--target",
             target,
             "--build-arg",
-            "APP_VERSION=0.25.0",
+            "APP_VERSION=0.26.0",
             "-t",
             image,
             ".",
@@ -268,7 +268,7 @@ def main() -> int:
 
         health = wait_http(f"{base}/healthz")
         assert_true(health["status"] == "ok", "healthz status=ok")
-        assert_true(health["service_version"] == "0.25.0", "版本 0.25.0")
+        assert_true(health["service_version"] == "0.26.0", "版本 0.26.0")
         assert_true(health["rule_version"] == "v1.7", "规则 v1.7")
         assert_true(health["groups"] == 24 and health["keywords"] == 385, "24 类 / 385 词")
         assert_true(
@@ -429,6 +429,11 @@ def main() -> int:
             and audit_status["auto_retention_recoveries"] == 0
             and audit_status["auto_retention_last_failure_at"] is None
             and audit_status["auto_retention_last_failure_error"] is None
+            and audit_status["auto_retention_paused"] is False
+            and audit_status["auto_retention_paused_at"] is None
+            and audit_status["auto_retention_last_resumed_at"] is None
+            and audit_status["auto_retention_pauses"] == 0
+            and audit_status["auto_retention_resumes"] == 0
             and audit_status["auto_retention_lock_timeouts"] == 0
             and audit_status["auto_retention_last_lock_wait_seconds"] is None
             and audit_status["auto_retention_last_crypto_lock_wait_seconds"] is None
@@ -493,6 +498,21 @@ def main() -> int:
             and isinstance(reconcile_data.get("before_plan"), dict)
             and isinstance(reconcile_data.get("after_plan"), dict),
             "运行时审计保留对账接口可用且默认保留策略关闭时为空操作",
+        )
+        pause_status, pause_body = post_json(
+            f"{base}/api/v1/audit/retention/auto/pause", {}, API_KEY
+        )
+        resume_status, resume_body = post_json(
+            f"{base}/api/v1/audit/retention/auto/resume", {}, API_KEY
+        )
+        assert_true(
+            pause_status == 409
+            and pause_body.get("code") == 1011
+            and "not enabled" in str(pause_body.get("msg"))
+            and resume_status == 409
+            and resume_body.get("code") == 1011
+            and "not enabled" in str(resume_body.get("msg")),
+            "默认关闭自动调度时暂停/恢复接口返回 409/1011",
         )
         metrics_req = urllib.request.Request(f"{base}/metrics")
         metrics_req.add_header("X-API-Key", API_KEY)
@@ -590,6 +610,9 @@ def main() -> int:
             and "ecommerce_compliance_audit_auto_retention_history_size 20" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_history_entries 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_recoveries_total 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_paused 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_pauses_total 0" in metrics_text
+            and "ecommerce_compliance_audit_auto_retention_resumes_total 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_lock_timeouts_total 0" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds 0.000000" in metrics_text
             and "ecommerce_compliance_audit_auto_retention_last_crypto_lock_wait_seconds 0.000000" in metrics_text
@@ -1334,7 +1357,7 @@ def main() -> int:
             mcp_base = f"http://127.0.0.1:{mcp_port}"
             mcp_ready = wait_http(f"{mcp_base}/readyz", timeout=60)
             assert_true(mcp_ready["status"] == "ready", "MCP /readyz status=ready")
-            assert_true(mcp_ready["service_version"] == "0.25.0", "MCP 版本 0.25.0")
+            assert_true(mcp_ready["service_version"] == "0.26.0", "MCP 版本 0.26.0")
             mcp_health = wait_http(f"{mcp_base}/healthz", timeout=10)
             assert_true(
                 mcp_health["status"] == "ok"

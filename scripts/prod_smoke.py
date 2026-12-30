@@ -509,6 +509,11 @@ def main(argv: list[str] | None = None) -> int:
         and manual_status.get("auto_retention_recoveries") == 0
         and manual_status.get("auto_retention_last_failure_at") is None
         and manual_status.get("auto_retention_last_failure_error") is None
+        and manual_status.get("auto_retention_paused") is False
+        and manual_status.get("auto_retention_paused_at") is None
+        and manual_status.get("auto_retention_last_resumed_at") is None
+        and manual_status.get("auto_retention_pauses") == 0
+        and manual_status.get("auto_retention_resumes") == 0
         and manual_status.get("auto_retention_lock_timeouts") == 0
         and manual_status.get("auto_retention_last_lock_wait_seconds") is None
         and manual_status.get("auto_retention_last_crypto_lock_wait_seconds") is None
@@ -529,7 +534,35 @@ def main(argv: list[str] | None = None) -> int:
         f"enabled={(manual_status or {}).get('auto_retention_enabled')} "
         f"interval={(manual_status or {}).get('auto_retention_interval_seconds')} "
         f"running={(manual_status or {}).get('auto_retention_scheduler_running')} "
+        f"paused={(manual_status or {}).get('auto_retention_paused')} "
         f"runs={(manual_status or {}).get('auto_retention_runs')}",
+    )
+
+    pause_status, _, pause_raw = call(
+        args.api_base,
+        "/api/v1/audit/retention/auto/pause",
+        method="POST",
+        headers=auth_headers,
+    )
+    pause_body = _json_body(pause_raw) or {}
+    resume_status, _, resume_raw = call(
+        args.api_base,
+        "/api/v1/audit/retention/auto/resume",
+        method="POST",
+        headers=auth_headers,
+    )
+    resume_body = _json_body(resume_raw) or {}
+    add(
+        "audit_auto_retention_control_conflict",
+        pause_status == 409
+        and pause_body.get("code") == 1011
+        and "not enabled" in str(pause_body.get("msg"))
+        and resume_status == 409
+        and resume_body.get("code") == 1011
+        and "not enabled" in str(resume_body.get("msg")),
+        pause_status,
+        f"pause_code={pause_body.get('code')} resume_code={resume_body.get('code')} "
+        f"msg={pause_body.get('msg')}",
     )
 
     status, _, raw = call(args.api_base, "/metrics", headers=auth_headers)
@@ -563,6 +596,9 @@ def main(argv: list[str] | None = None) -> int:
         and "ecommerce_compliance_audit_auto_retention_history_size 20" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_history_entries 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_recoveries_total 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_paused 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_pauses_total 0" in metrics_text
+        and "ecommerce_compliance_audit_auto_retention_resumes_total 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_lock_timeouts_total 0" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_last_lock_wait_seconds 0.000000" in metrics_text
         and "ecommerce_compliance_audit_auto_retention_last_crypto_lock_wait_seconds 0.000000" in metrics_text

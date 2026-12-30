@@ -10,8 +10,8 @@ services:
       context: .
       target: api
       args:
-        APP_VERSION: "0.25.0"
-    image: ecommerce-compliance-mcp:0.25.0
+        APP_VERSION: "0.26.0"
+    image: ecommerce-compliance-mcp:0.26.0
     environment:
       APP_ENV: "production"
       RULES_PATH: /app/rules/ecommerce_rules.json
@@ -79,8 +79,8 @@ services:
       context: .
       target: mcp
       args:
-        APP_VERSION: "0.25.0"
-    image: ecommerce-compliance-mcp:0.25.0-mcp
+        APP_VERSION: "0.26.0"
+    image: ecommerce-compliance-mcp:0.26.0-mcp
     environment:
       APP_ENV: "production"
       RULES_PATH: /app/rules/ecommerce_rules.json

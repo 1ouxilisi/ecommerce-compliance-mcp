@@ -1,0 +1,84 @@
+{
+  "version": "0.26.0",
+  "generated_at": "2026-12-30T05:32:35Z",
+  "passed": true,
+  "passed_count": 15,
+  "total_count": 15,
+  "checks": [
+    {
+      "name": "production_stack_v0_26_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.26.0 mcp_image=ecommerce-compliance-mcp:0.26.0-mcp"
+    },
+    {
+      "name": "production_control_defaults",
+      "passed": true,
+      "detail": "paused=False paused_at=None pauses=0 resumes=0"
+    },
+    {
+      "name": "production_control_disabled_conflict_and_noop",
+      "passed": true,
+      "detail": "pause=409/automatic retention scheduler not enabled resume=409/automatic retention scheduler not enabled seq=11329->11329"
+    },
+    {
+      "name": "temp_a_startup_scheduler_running_not_paused",
+      "passed": true,
+      "detail": "next_run_at=2026-12-30T05:32:10.995Z next_delay=2.0"
+    },
+    {
+      "name": "temp_a_first_success_run",
+      "passed": true,
+      "detail": "runs=1 seq=12 records=12"
+    },
+    {
+      "name": "temp_a_pause_control_response_and_state",
+      "passed": true,
+      "detail": "paused_at=2026-12-30T05:32:11.833Z pauses=1 runs=1"
+    },
+    {
+      "name": "temp_a_paused_blocks_cycles_keeps_healthy_and_idempotent",
+      "passed": true,
+      "detail": "runs=1 overdue=False degraded=False health=ok"
+    },
+    {
+      "name": "temp_a_resume_control_response_and_reschedule",
+      "passed": true,
+      "detail": "last_resumed_at=2026-12-30T05:32:16.186Z next_delay=2.0"
+    },
+    {
+      "name": "temp_a_resume_runs_next_cycle_and_resume_idempotent",
+      "passed": true,
+      "detail": "runs=2 outcome=success resume_again=not paused"
+    },
+    {
+      "name": "temp_a_pause_before_failure_resume_reschedules_base_interval",
+      "passed": true,
+      "detail": "paused_runs=2 resume2_delay=2.0"
+    },
+    {
+      "name": "temp_a_failure_enters_backoff",
+      "passed": true,
+      "detail": "consecutive=1 next_delay=4.0 error=audit retention lock wait timed out after 1s"
+    },
+    {
+      "name": "temp_a_pause_during_backoff_blocks_cycles_past_backoff_window",
+      "passed": true,
+      "detail": "pauses=3 runs=3->3 failures=1->1"
+    },
+    {
+      "name": "temp_a_resume_preserves_backoff_delay",
+      "passed": true,
+      "detail": "resume3_delay=4.0 backoff=True consecutive=1"
+    },
+    {
+      "name": "temp_a_recovery_after_pause_resume_backoff",
+      "passed": true,
+      "detail": "recovery_run=4 recoveries=1 pauses=3 resumes=3"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=8243310cb0cef2ce health=ok seq=11329->11329"
+    }
+  ]
+}

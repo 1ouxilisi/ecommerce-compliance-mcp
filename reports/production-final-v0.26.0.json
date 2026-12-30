@@ -1,0 +1,83 @@
+{
+  "health": {
+    "status": "ok",
+    "service_version": "0.26.0",
+    "audit_healthy": true,
+    "rate_limit_backend": "sqlite"
+  },
+  "readyz_status": 200,
+  "readyz": {
+    "status": "ready",
+    "service_version": "0.26.0",
+    "checks": {
+      "rules": "ok",
+      "audit": "ok",
+      "rate_limit": "ok",
+      "auth": "ok"
+    }
+  },
+  "audit_status": {
+    "healthy": true,
+    "retention_segments": 0,
+    "retention_max_bytes": 0,
+    "retention_max_age_seconds": 0,
+    "retention_manifest_exists": false,
+    "auto_retention_enabled": false,
+    "auto_retention_interval_seconds": 0,
+    "auto_retention_scheduler_expected": false,
+    "auto_retention_scheduler_running": false,
+    "auto_retention_scheduler_degraded": false,
+    "auto_retention_overdue": false,
+    "auto_retention_overdue_grace_seconds": 300,
+    "auto_retention_jitter_seconds": 0,
+    "auto_retention_backoff_max_seconds": 0,
+    "auto_retention_next_delay_seconds": null,
+    "auto_retention_last_jitter_seconds": null,
+    "auto_retention_backoff_active": false,
+    "auto_retention_lock_timeout_seconds": 30,
+    "auto_retention_lock_timeouts": 0,
+    "auto_retention_last_lock_wait_seconds": null,
+    "auto_retention_last_crypto_lock_wait_seconds": null,
+    "auto_retention_last_instance_lock_wait_seconds": null,
+    "auto_retention_last_file_lock_wait_seconds": null,
+    "auto_retention_runs": 0,
+    "auto_retention_failures": 0,
+    "auto_retention_history_size": 20,
+    "auto_retention_recent_runs": [],
+    "auto_retention_recoveries": 0,
+    "auto_retention_last_failure_at": null,
+    "auto_retention_last_failure_error": null,
+    "auto_retention_paused": false,
+    "auto_retention_paused_at": null,
+    "auto_retention_last_resumed_at": null,
+    "auto_retention_pauses": 0,
+    "auto_retention_resumes": 0
+  },
+  "audit_verify": {
+    "valid": true,
+    "first_seq": 1,
+    "last_seq": 11829,
+    "chained_entries": 11829,
+    "segment_count": 1
+  },
+  "metrics": {
+    "rate_limit_rejections_total": 0.0,
+    "auto_retention_lock_timeout_seconds": 30.0,
+    "auto_retention_lock_timeouts_total": 0.0,
+    "auto_retention_last_lock_wait_seconds": 0.0,
+    "auto_retention_last_crypto_lock_wait_seconds": 0.0,
+    "auto_retention_last_instance_lock_wait_seconds": 0.0,
+    "auto_retention_last_file_lock_wait_seconds": 0.0,
+    "auto_retention_jitter_seconds": 0.0,
+    "auto_retention_backoff_max_seconds": 0.0,
+    "auto_retention_next_delay_seconds": 0.0,
+    "auto_retention_last_jitter_seconds": 0.0,
+    "auto_retention_backoff_active": 0.0,
+    "auto_retention_history_size": 20.0,
+    "auto_retention_history_entries": 0.0,
+    "auto_retention_recoveries_total": 0.0,
+    "auto_retention_paused": 0.0,
+    "auto_retention_pauses_total": 0.0,
+    "auto_retention_resumes_total": 0.0
+  }
+}

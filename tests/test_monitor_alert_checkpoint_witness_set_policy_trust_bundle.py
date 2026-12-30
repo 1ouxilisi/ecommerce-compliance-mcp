@@ -273,7 +273,7 @@ def test_receiver_policy_trust_bundle_security_cases(
             app = _receiver_app(trust_bundle=bundle1, **common)
             status, health = app.health()
             assert status == 200
-            assert health["service_version"] == "0.25.0"
+            assert health["service_version"] == "0.26.0"
             assert health["witness_set_policy_trust_bundle_configured"] is True
             assert health["witness_set_policy_trust_bundle_valid"] is True
             assert health["witness_set_policy_trust_bundle_sequence"] == 1
