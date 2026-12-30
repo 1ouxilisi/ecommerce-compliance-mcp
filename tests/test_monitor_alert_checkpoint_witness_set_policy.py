@@ -429,7 +429,7 @@ def test_receiver_policy_startup_health_and_fail_closed(
         )
         status, health = app.health()
         assert status == 200
-        assert health["service_version"] == "0.23.0"
+        assert health["service_version"] == "0.24.0"
         assert health["witness_mode"] == "quorum"
         assert health["witness_synced"] == 3
         assert health["witness_set_policy_configured"] is True
@@ -1359,7 +1359,7 @@ def test_receiver_policy_trust_startup_rotation_and_revocation(
         )
         status, health = app.health()
         assert status == 200
-        assert health["service_version"] == "0.23.0"
+        assert health["service_version"] == "0.24.0"
         assert health["witness_set_policy_trust_mode"] == "trust_config"
         assert health["witness_set_policy_active_key_id"] == active["key_id"]
         assert (

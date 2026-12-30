@@ -28,6 +28,10 @@ fsync 失败时回滚本次未同步的追加并计入写入失败（失败关�
 可选配置 `AUDIT_RETENTION_AUTO_LOCK_TIMEOUT_SECONDS`（默认 30 秒，0 禁用）限制自动对账等待进程内锁
 （`_crypto_lock`、实例锁）与跨进程文件锁的统一超时预算，超时记为本轮失败并累计
 `auto_retention_lock_timeouts`，后台线程在下一周期继续重试；状态记录总等待与分阶段等待耗时。
+可选配置 `AUDIT_RETENTION_AUTO_JITTER_SECONDS`（非负整数秒，默认 0 关闭）后，每次自动调度等待
+在基础间隔上叠加 `[0, J]` 随机抖动，降低多进程同时唤醒争用；可选配置
+`AUDIT_RETENTION_AUTO_BACKOFF_MAX_SECONDS`（非负整数秒，默认 0 关闭）后，连续失败后的下一次等待
+按 `interval * 2^(连续失败次数)` 指数退避并以上限截断，成功对账后恢复基础间隔。
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import threading
@@ -567,6 +572,8 @@ class AuditLog:
         retention_auto_interval_seconds: int | None = None,
         retention_auto_overdue_grace_seconds: int | None = None,
         retention_auto_lock_timeout_seconds: int | None = None,
+        retention_auto_jitter_seconds: int | None = None,
+        retention_auto_backoff_max_seconds: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path).expanduser() if path else None
         self.hmac_key = (hmac_key if hmac_key is not None else os.getenv("AUDIT_HMAC_KEY", "")).strip()
@@ -610,6 +617,20 @@ class AuditLog:
                 retention_auto_lock_timeout_seconds = _parse_nonnegative_int(raw_lock_timeout)
         self.auto_retention_lock_timeout_seconds = max(
             0, int(retention_auto_lock_timeout_seconds)
+        )
+        if retention_auto_jitter_seconds is None:
+            retention_auto_jitter_seconds = _parse_nonnegative_int(
+                os.getenv("AUDIT_RETENTION_AUTO_JITTER_SECONDS")
+            )
+        self.auto_retention_jitter_seconds = max(
+            0, int(retention_auto_jitter_seconds)
+        )
+        if retention_auto_backoff_max_seconds is None:
+            retention_auto_backoff_max_seconds = _parse_nonnegative_int(
+                os.getenv("AUDIT_RETENTION_AUTO_BACKOFF_MAX_SECONDS")
+            )
+        self.auto_retention_backoff_max_seconds = max(
+            0, int(retention_auto_backoff_max_seconds)
         )
         self.retention_pruned_segments = 0
         self.retention_pruned_bytes = 0
@@ -661,8 +682,11 @@ class AuditLog:
         self.auto_retention_last_crypto_lock_wait_seconds: float | None = None
         self.auto_retention_last_instance_lock_wait_seconds: float | None = None
         self.auto_retention_last_file_lock_wait_seconds: float | None = None
+        self.auto_retention_last_jitter_seconds: float | None = None
         self._auto_retention_next_run_at: str | None = None
         self._auto_retention_next_run_monotonic: float | None = None
+        self._auto_retention_next_delay_seconds: float | None = None
+        self._auto_retention_backoff_active = False
         self._auto_retention_started = False
         self._auto_retention_stop: threading.Event | None = None
         self._auto_retention_thread: threading.Thread | None = None
@@ -1288,8 +1312,11 @@ class AuditLog:
             auto_retention_last_file_lock_wait_seconds = (
                 self.auto_retention_last_file_lock_wait_seconds
             )
+            auto_retention_last_jitter_seconds = self.auto_retention_last_jitter_seconds
             auto_retention_next_run_at = self._auto_retention_next_run_at
             auto_retention_next_run_monotonic = self._auto_retention_next_run_monotonic
+            auto_retention_next_delay_seconds = self._auto_retention_next_delay_seconds
+            auto_retention_backoff_active = self._auto_retention_backoff_active
             auto_retention_started = self._auto_retention_started
             retention_pruned_segments = self.retention_pruned_segments
             retention_pruned_bytes = self.retention_pruned_bytes
@@ -1424,6 +1451,8 @@ class AuditLog:
             "manual_retention_error": manual_retention_error,
             "auto_retention_enabled": bool(self.auto_retention_interval_seconds > 0),
             "auto_retention_interval_seconds": self.auto_retention_interval_seconds,
+            "auto_retention_jitter_seconds": self.auto_retention_jitter_seconds,
+            "auto_retention_backoff_max_seconds": self.auto_retention_backoff_max_seconds,
             "auto_retention_scheduler_expected": auto_expected,
             "auto_retention_scheduler_running": auto_running,
             "auto_retention_scheduler_degraded": auto_degraded,
@@ -1438,7 +1467,10 @@ class AuditLog:
             "auto_retention_last_crypto_lock_wait_seconds": auto_retention_last_crypto_lock_wait_seconds,
             "auto_retention_last_instance_lock_wait_seconds": auto_retention_last_instance_lock_wait_seconds,
             "auto_retention_last_file_lock_wait_seconds": auto_retention_last_file_lock_wait_seconds,
+            "auto_retention_last_jitter_seconds": auto_retention_last_jitter_seconds,
             "auto_retention_next_run_at": auto_retention_next_run_at,
+            "auto_retention_next_delay_seconds": auto_retention_next_delay_seconds,
+            "auto_retention_backoff_active": auto_retention_backoff_active,
             "auto_retention_runs": auto_retention_runs,
             "auto_retention_failures": auto_retention_failures,
             "auto_retention_consecutive_failures": auto_retention_consecutive_failures,
@@ -2614,27 +2646,68 @@ class AuditLog:
         )
         return result
 
-    def _schedule_auto_retention_next_run(self, delay: float) -> None:
-        """记录下一周期截止时间（单调时钟用于看门狗，墙钟仅用于状态展示）。"""
+    def _compute_auto_retention_delay(self) -> tuple[float, float, bool]:
+        """计算下一次自动对账等待时长（基础间隔 + 失败指数退避 + 随机抖动）。"""
+        interval = float(self.auto_retention_interval_seconds)
+        if interval <= 0:
+            return 0.0, 0.0, False
+        with self._stats_lock:
+            consecutive_failures = self.auto_retention_consecutive_failures
+        backoff_active = bool(
+            consecutive_failures > 0 and self.auto_retention_backoff_max_seconds > 0
+        )
+        base_delay = interval
+        if backoff_active:
+            cap = max(interval, float(self.auto_retention_backoff_max_seconds))
+            exponent = min(consecutive_failures, 30)
+            base_delay = min(interval * float(2**exponent), cap)
+        jitter_seconds = 0.0
+        if self.auto_retention_jitter_seconds > 0:
+            jitter_seconds = random.uniform(0.0, float(self.auto_retention_jitter_seconds))
+        return base_delay + jitter_seconds, jitter_seconds, backoff_active
+
+    def _schedule_auto_retention_next_run(
+        self,
+        delay: float,
+        *,
+        jitter_seconds: float = 0.0,
+        backoff_active: bool = False,
+    ) -> None:
+        """记录下一周期截止时间与调度等待明细（单调时钟用于看门狗）。"""
         safe_delay = max(0.0, float(delay))
         next_monotonic = time.monotonic() + safe_delay
         next_at = _utc_from_epoch(time.time() + safe_delay)
         with self._stats_lock:
             self._auto_retention_next_run_monotonic = next_monotonic
             self._auto_retention_next_run_at = next_at
+            self._auto_retention_next_delay_seconds = round(safe_delay, 6)
+            self.auto_retention_last_jitter_seconds = round(
+                max(0.0, float(jitter_seconds)), 6
+            )
+            self._auto_retention_backoff_active = bool(backoff_active)
 
     def _clear_auto_retention_next_run(self) -> None:
         with self._stats_lock:
             self._auto_retention_next_run_monotonic = None
             self._auto_retention_next_run_at = None
+            self._auto_retention_next_delay_seconds = None
+            self._auto_retention_backoff_active = False
 
     def _auto_retention_loop(self, stop_event: threading.Event) -> None:
         """周期自动对账线程主体：等待间隔后执行一次对账，失败记录后继续等待下一周期。
 
         每轮记录周期开始时间与耗时；下一周期截止时间由启动时和上一轮结束后写入，
         对账阻塞期间保留本轮原定截止时间，供 status/健康检查计算 overdue。
+        失败后按连续失败次数计算指数退避（可由上限截断），成功后退避自动清零；
+        每次调度等待可叠加随机抖动。
         """
-        while not stop_event.wait(self.auto_retention_interval_seconds):
+        while True:
+            with self._stats_lock:
+                delay = self._auto_retention_next_delay_seconds
+            if delay is None:
+                delay = float(self.auto_retention_interval_seconds)
+            if stop_event.wait(max(0.0, float(delay))):
+                break
             started_mono = time.monotonic()
             with self._stats_lock:
                 self.auto_retention_last_started_at = utc_now()
@@ -2650,7 +2723,14 @@ class AuditLog:
                     self.auto_retention_last_duration_seconds = round(duration, 6)
             if stop_event.is_set():
                 break
-            self._schedule_auto_retention_next_run(self.auto_retention_interval_seconds)
+            next_delay, jitter_seconds, backoff_active = (
+                self._compute_auto_retention_delay()
+            )
+            self._schedule_auto_retention_next_run(
+                next_delay,
+                jitter_seconds=jitter_seconds,
+                backoff_active=backoff_active,
+            )
 
     def start_auto_retention_scheduler(self) -> bool:
         """按配置启动周期自动对账后台守护线程；未启用、未配置路径或已运行时返回 False。"""
@@ -2671,7 +2751,14 @@ class AuditLog:
             )
             self._auto_retention_stop = stop_event
             self._auto_retention_thread = thread
-            self._schedule_auto_retention_next_run(self.auto_retention_interval_seconds)
+            initial_delay, initial_jitter, initial_backoff = (
+                self._compute_auto_retention_delay()
+            )
+            self._schedule_auto_retention_next_run(
+                initial_delay,
+                jitter_seconds=initial_jitter,
+                backoff_active=initial_backoff,
+            )
             with self._stats_lock:
                 self._auto_retention_started = True
                 self.auto_retention_scheduler_started_at = utc_now()
@@ -2683,13 +2770,16 @@ class AuditLog:
                 with self._stats_lock:
                     self._auto_retention_started = False
                     self.auto_retention_scheduler_started_at = None
+                    self.auto_retention_last_jitter_seconds = None
                 self._clear_auto_retention_next_run()
                 raise
         logger.info(
             "audit auto retention scheduler started: interval_seconds=%d "
-            "overdue_grace_seconds=%d",
+            "overdue_grace_seconds=%d jitter_seconds=%d backoff_max_seconds=%d",
             self.auto_retention_interval_seconds,
             self.auto_retention_overdue_grace_seconds,
+            self.auto_retention_jitter_seconds,
+            self.auto_retention_backoff_max_seconds,
         )
         return True
 

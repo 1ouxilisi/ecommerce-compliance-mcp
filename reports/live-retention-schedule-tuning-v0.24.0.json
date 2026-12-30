@@ -1,0 +1,59 @@
+{
+  "version": "0.24.0",
+  "generated_at": "2026-12-30T04:18:18Z",
+  "passed": true,
+  "passed_count": 10,
+  "total_count": 10,
+  "checks": [
+    {
+      "name": "production_stack_v0_24_0",
+      "passed": true,
+      "detail": "api_image=ecommerce-compliance-mcp:0.24.0 mcp_image=ecommerce-compliance-mcp:0.24.0-mcp"
+    },
+    {
+      "name": "production_schedule_tuning_defaults",
+      "passed": true,
+      "detail": "jitter=0 backoff_max=0 next_delay=None last_jitter=None backoff_active=False"
+    },
+    {
+      "name": "production_schedule_tuning_disabled_noop",
+      "passed": true,
+      "detail": "seq=10326->10326"
+    },
+    {
+      "name": "temp_scheduler_started_with_tuning",
+      "passed": true,
+      "detail": "2026-12-30 04:17:47,226 INFO ecommerce_compliance.audit audit auto retention scheduler started: interval_seconds=2 overdue_grace_seconds=60 jitter_seconds=1 backoff_max_seconds=8"
+    },
+    {
+      "name": "temp_normal_cycle_jitter_schedule",
+      "passed": true,
+      "detail": "delay=2.981517 jitter=0.981517 runs=1 verify=True"
+    },
+    {
+      "name": "temp_first_failure_backoff_doubles",
+      "passed": true,
+      "detail": "failures=1 delay=4.387985 jitter=0.387985 ready=503 health=degraded"
+    },
+    {
+      "name": "temp_second_failure_backoff_quadruples",
+      "passed": true,
+      "detail": "failures=2 delay=8.639148 jitter=0.639148"
+    },
+    {
+      "name": "temp_third_failure_backoff_capped",
+      "passed": true,
+      "detail": "failures=3 delay=8.05527 jitter=0.05527"
+    },
+    {
+      "name": "temp_success_resets_backoff_keeps_jitter",
+      "passed": true,
+      "detail": "recover_elapsed=7.755s runs=5 failures=3 delay=2.535167 jitter=0.535167 ready=200 verify=True"
+    },
+    {
+      "name": "production_audit_unchanged_and_healthy_after_live_checks",
+      "passed": true,
+      "detail": "sha=ebb819c97d256696 health=ok seq=10326->10326"
+    }
+  ]
+}
