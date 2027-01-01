@@ -1,5 +1,7 @@
 # 电商直播话术合规校验服务
 
+> 📦 **交付实施包**（30 分钟部署 / 交付物清单 / 验收标准 / 培训手册）：[DELIVERY.md](./DELIVERY.md)
+
 [![CI](https://github.com/1ouxilisi/ecommerce-compliance-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/1ouxilisi/ecommerce-compliance-mcp/actions/workflows/ci.yml)
 
 > 面向智能体与自动化营销流程的前置风险预审工具，覆盖《广告法》及主流电商平台直播违规规则，识别营销话术风险点，输出结构化结果。提供 REST 与 MCP 两种接入方式，可无缝接入直播脚本生成、客服自动回复、短视频文案等自动化链路。
