@@ -5,7 +5,7 @@
 > 面向智能体与自动化营销流程的前置合规预检网关：用确定性规则识别直播话术风险，提供 REST 与 MCP 两种接入方式，输出可解释的结构化结果；检测层不调用大模型。
 
 - 📦 **交付实施包**（30 分钟部署 / 验收标准 / 培训手册）：[DELIVERY.md](DELIVERY.md)
-- 📄 **一页 Case Study**：[中文](CASE-STUDY.md) · [English](CASE-STUDY.en.md) · [网页版](https://1ouxilisi.github.io/case-study-ecommerce.html)
+- 📄 **一页 Case Study**（v0.5.62 冻结展示版；其中 317 passed 是冻结时数字，当前 v0.32.0 验收数字见本页）：[中文](CASE-STUDY.md) · [English](CASE-STUDY.en.md) · [网页版](https://1ouxilisi.github.io/case-study-ecommerce.html)
 - 🧾 **当前版本**：`v0.32.0`，变更摘要见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
 - 🧪 **外部验证**：见 [docs/EXTERNAL_VALIDATION.md](docs/EXTERNAL_VALIDATION.md) · 公开征集 [#1](https://github.com/1ouxilisi/ecommerce-compliance-mcp/issues/1)
 
