@@ -4,6 +4,8 @@
 - Repository: `ecommerce-compliance-mcp`
 - Chinese version: [CASE-STUDY.md](CASE-STUDY.md)
 
+> **Current-version note**: this page is the frozen v0.5.62 showcase (2026-12-29); figures such as `317 passed` are from that snapshot. The current mainline is `v0.32.0`; see [README.md](README.md) and [RELEASE_NOTES.md](RELEASE_NOTES.md) for current acceptance numbers.
+
 ## In One Sentence
 
 A pre-publication compliance gateway for livestream scripts, customer-service auto-replies, and short-video copy: deterministic rules provide low-latency checks, while offline-verifiable hash chains, signatures, witnesses, a transparency log, and fail-closed state machines keep audit evidence from being silently rewritten or rolled back.
