@@ -5,8 +5,8 @@
 ## 当前状态（2027-01-02）
 
 - 外部独立反馈：**0 / 3**
-- 公开征集 Issue：待创建（创建后把链接补到此处）
-- 反馈入口：使用仓库的 `External validation report` Issue 模板
+- 公开征集 Issue：[#1](https://github.com/1ouxilisi/ecommerce-compliance-mcp/issues/1)
+- 反馈入口：使用仓库的 [External validation report](https://github.com/1ouxilisi/ecommerce-compliance-mcp/issues/new?template=external-validation.yml) Issue 模板
 
 ## 一条有效外部反馈是什么
 
