@@ -7,7 +7,7 @@
 - 📦 **交付实施包**（30 分钟部署 / 验收标准 / 培训手册）：[DELIVERY.md](DELIVERY.md)
 - 📄 **一页 Case Study**：[中文](CASE-STUDY.md) · [English](CASE-STUDY.en.md) · [网页版](https://1ouxilisi.github.io/case-study-ecommerce.html)
 - 🧾 **当前版本**：`v0.32.0`，变更摘要见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
-- 🧪 **外部验证**：见 [docs/EXTERNAL_VALIDATION.md](docs/EXTERNAL_VALIDATION.md)
+- 🧪 **外部验证**：见 [docs/EXTERNAL_VALIDATION.md](docs/EXTERNAL_VALIDATION.md) · 公开征集 [#1](https://github.com/1ouxilisi/ecommerce-compliance-mcp/issues/1)
 
 ---
 
@@ -152,7 +152,7 @@ cp .env.example .env               # 填 API_KEY / API_KEYS_FILE、MCP_TOKEN、A
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-服务器（systemd + Caddy）步骤见 [deploy/README.md](deploy/README.md)；Docker 构建与排错见 [docs/docker.md](docs/docker.md)；环境变量全表见 [docs/CONFIGURATION.md](docs/CONFIGURATION.md)（若不存在，以 `.env.example` 为准）。
+服务器（systemd + Caddy）步骤见 [deploy/README.md](deploy/README.md)；Docker 构建与排错见 [docs/docker.md](docs/docker.md)；环境变量全表以 [.env.example](.env.example) 为准。
 
 ---
 
@@ -172,7 +172,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 - 接口与接入：[docs/api-spec.md](docs/api-spec.md) · [docs/mcp.md](docs/mcp.md)
 - 部署与运行：[deploy/README.md](deploy/README.md) · [docs/docker.md](docs/docker.md) · [.env.example](.env.example)
 - 评测与证据：[reports/BENCHMARK.md](reports/BENCHMARK.md) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
-- 外部验证：[docs/EXTERNAL_VALIDATION.md](docs/EXTERNAL_VALIDATION.md)
+- 外部验证：[docs/EXTERNAL_VALIDATION.md](docs/EXTERNAL_VALIDATION.md) · [Issue #1](https://github.com/1ouxilisi/ecommerce-compliance-mcp/issues/1)
 - 完整历史变更：当前 README 在 v0.32.0 之前包含全部逐版本记录，保留在 [旧 README（commit `ebf370d`）](https://github.com/1ouxilisi/ecommerce-compliance-mcp/blob/ebf370dcf8235ea1d773bdb34f955832ca640d78/README.md)；本次只做文档收敛，不改代码与规则。
 
 ## 授权说明
