@@ -4,6 +4,8 @@
 - 仓库：`ecommerce-compliance-mcp`
 - 英文版：[CASE-STUDY.en.md](CASE-STUDY.en.md)
 
+> **当前版本提示**：本页是 v0.5.62 冻结展示版（2026-12-29），`317 passed` 等均为冻结时数字；当前主线版本为 `v0.32.0`，最新验收口径见 [README.md](README.md) 与 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
+
 ## 一句话
 
 面向直播话术生成、客服自动回复和短视频文案等自动化链路的前置合规网关：用确定性规则做低延迟预审，用可离线验证的哈希链、签名、见证、透明日志和失败关闭状态机保证审计证据不被静默改写或回滚。
