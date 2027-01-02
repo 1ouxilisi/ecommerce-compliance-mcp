@@ -1,0 +1,52 @@
+name: External validation report
+about: Report an independent reproduction or deployment of ecommerce-compliance-mcp
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing independently. Please do not include API keys, private URLs, or customer transcript text.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, Docker version if applicable
+      placeholder: Ubuntu 24.04 / Python 3.12 / Docker 27.x
+    validations:
+      required: true
+  - type: dropdown
+    id: path
+    attributes:
+      label: Validation path
+      options:
+        - Local Python
+        - Docker smoke
+        - REST API
+        - MCP
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands run
+      description: Paste the exact commands from README or describe the deployment
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Result
+      description: PASS / FAIL, expected vs actual, last lines of output (sanitized)
+    validations:
+      required: true
+  - type: input
+    id: duration
+    attributes:
+      label: Duration / commit or version
+      placeholder: v0.32.0 / main @ abc1234 / ~3 min
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes or issues
+      description: Any unexpected error, docs friction, or suggestion
